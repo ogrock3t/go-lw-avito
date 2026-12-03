@@ -140,6 +140,7 @@ func (w *Worker) Start(ctx context.Context) error {
 		w.runScanner(scannerCtx)
 	}()
 
+	w.logger.InfoContext(workersCtx, "position worker pool started", slog.Int("workers", w.workers))
 	for i := 0; i < w.workers; i++ {
 		go func() {
 			defer wg.Done()
@@ -153,6 +154,7 @@ func (w *Worker) Start(ctx context.Context) error {
 
 		cancelScanner()
 		cancelWorkers()
+		w.logger.InfoContext(workersCtx, "position worker pool stopped", slog.Int("workers", w.workers))
 		close(w.done)
 	}()
 

@@ -10,6 +10,8 @@ import (
 )
 
 func (w *Worker) runScanner(ctx context.Context) {
+	w.logger.InfoContext(ctx, "position scanner started")
+	defer w.logger.InfoContext(ctx, "position scanner stopped")
 	defer w.ticker.Stop()
 
 	ticks := w.ticker.C()

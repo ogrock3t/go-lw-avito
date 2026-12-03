@@ -484,6 +484,33 @@ func TestWorker_ProcessesAllTasksWithConfiguredConcurrency(t *testing.T) {
 	}
 }
 
+func TestWorker_LogsScannerAndPoolLifecycle(t *testing.T) {
+	var logs bytes.Buffer
+	logger := slog.New(slog.NewJSONHandler(&logs, nil))
+	tracer := tracenoop.NewTracerProvider().Tracer("positions.test")
+	fixture := newWorkerFixtureWithTelemetry(t, 3, 3, logger, tracer)
+	fixture.start(t)
+	fixture.scan(t, nil)
+
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := fixture.worker.Shutdown(shutdownCtx); err != nil {
+		t.Fatalf("shutdown worker: %v", err)
+	}
+
+	for _, message := range []string{
+		"position scanner started",
+		"position scanner stopped",
+		"position worker pool started",
+		"position worker pool stopped",
+	} {
+		record := fmt.Sprintf(`"level":"INFO","msg":%q`, message)
+		if got := bytes.Count(logs.Bytes(), []byte(record)); got != 1 {
+			t.Errorf("Info logs for %q = %d, want 1", message, got)
+		}
+	}
+}
+
 func TestWorker_CancellationStopsScannerAndActiveRequests(t *testing.T) {
 	fixture := newWorkerFixture(t, 2, 2)
 	started := make(chan struct{}, 2)
