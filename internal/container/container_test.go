@@ -234,7 +234,7 @@ func TestContainer_CloseDrainsHTTPThenWorkersBeforeClosingResources(t *testing.T
 	waitShutdownEvent(t, resourcesClosed)
 }
 
-func TestContainer_CloseDeadlineCancelsHTTPAndWorkers(t *testing.T) {
+func TestContainer_CloseDeadlineCancelsHTTPWithoutWaitingForPush(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -248,14 +248,17 @@ func TestContainer_CloseDeadlineCancelsHTTPAndWorkers(t *testing.T) {
 		ticker.EXPECT().Stop(),
 	)
 	pushStarted := make(chan struct{})
-	pushStopped := make(chan error, 1)
+	pushCanceled := make(chan error, 1)
+	releasePush := make(chan struct{})
+	defer close(releasePush)
 	staleTrip := model.StaleTrip{TripID: uuid.New(), DriverID: uuid.New()}
 	gateway := NewMockpushGateway(ctrl)
 	gateway.EXPECT().RequestPosition(gomock.Any(), staleTrip.DriverID, staleTrip.TripID).
 		DoAndReturn(func(requestCtx context.Context, _, _ uuid.UUID) error {
 			close(pushStarted)
 			<-requestCtx.Done()
-			pushStopped <- requestCtx.Err()
+			pushCanceled <- requestCtx.Err()
+			<-releasePush
 			return requestCtx.Err()
 		})
 	repo := NewMocktripRepository(ctrl)
@@ -333,14 +336,19 @@ func TestContainer_CloseDeadlineCancelsHTTPAndWorkers(t *testing.T) {
 	defer shutdownCancel()
 	shutdownDone := make(chan error, 1)
 	go func() { shutdownDone <- app.Close(shutdownCtx) }()
-	if err := waitShutdownEvent(t, shutdownDone); !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatalf("close error = %v, want deadline exceeded", err)
+	if err := waitShutdownEvent(t, pushCanceled); !errors.Is(err, context.Canceled) {
+		t.Errorf("push request error = %v, want canceled", err)
+	}
+	select {
+	case err := <-shutdownDone:
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("close error = %v, want deadline exceeded", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("close waited for the canceled push request to return")
 	}
 	if err := waitShutdownEvent(t, httpStopped); !errors.Is(err, context.Canceled) {
 		t.Errorf("HTTP request error = %v, want canceled", err)
-	}
-	if err := waitShutdownEvent(t, pushStopped); !errors.Is(err, context.Canceled) {
-		t.Errorf("push request error = %v, want canceled", err)
 	}
 	waitShutdownEvent(t, scannerStopped)
 	waitShutdownEvent(t, requestDone)

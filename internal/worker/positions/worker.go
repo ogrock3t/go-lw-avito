@@ -183,8 +183,6 @@ func (w *Worker) Shutdown(ctx context.Context) error {
 
 	case <-ctx.Done():
 		cancelWorkers()
-		<-done
-
 		return fmt.Errorf("shutdown position worker: %w", ctx.Err())
 	}
 }
