@@ -1,19 +1,26 @@
 package positions_test
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"reflect"
+	"slices"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
 	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
 	"go.opentelemetry.io/otel/sdk/metric/metricdata"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+	"go.opentelemetry.io/otel/sdk/trace/tracetest"
+	"go.opentelemetry.io/otel/trace"
 	tracenoop "go.opentelemetry.io/otel/trace/noop"
 	"go.uber.org/mock/gomock"
 
@@ -319,6 +326,86 @@ func TestWorker_ContinuesAfterPushError(t *testing.T) {
 	receive(t, finished)
 }
 
+func TestWorker_ReportsPushFailuresAndCancellation(t *testing.T) {
+	tests := []struct {
+		name       string
+		gatewayErr error
+		result     string
+		logLevel   slog.Level
+		spanStatus codes.Code
+		spanEvents int
+	}{
+		{
+			name: "trip canceled during push", result: "canceled",
+			logLevel: slog.LevelDebug, spanStatus: codes.Unset,
+		},
+		{
+			name: "gateway unavailable", gatewayErr: errors.New("push service unavailable"),
+			result: "error", logLevel: slog.LevelWarn, spanStatus: codes.Error, spanEvents: 1,
+		},
+		{
+			name: "push timed out", gatewayErr: fmt.Errorf("send push: %w", context.DeadlineExceeded),
+			result: "timeout", logLevel: slog.LevelWarn, spanStatus: codes.Error, spanEvents: 1,
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			var logs bytes.Buffer
+			logger := slog.New(slog.NewJSONHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug}))
+			spans := tracetest.NewSpanRecorder()
+			tracer := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(spans)).Tracer("positions.test")
+			fixture := newWorkerFixtureWithTelemetry(t, 1, 1, logger, tracer)
+			trip := staleTrip(time.Minute)
+			started := make(chan struct{})
+
+			fixture.push.EXPECT().
+				RequestPosition(gomock.Any(), trip.DriverID, trip.TripID).
+				DoAndReturn(func(ctx context.Context, _, _ uuid.UUID) error {
+					close(started)
+					if test.gatewayErr != nil {
+						return test.gatewayErr
+					}
+					<-ctx.Done()
+					return fmt.Errorf("send push: %w", ctx.Err())
+				})
+
+			fixture.start(t)
+			fixture.scan(t, []model.StaleTrip{trip})
+			receive(t, started)
+			if test.gatewayErr == nil {
+				fixture.worker.CancelTrip(trip.TripID)
+			}
+			shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			if err := fixture.worker.Shutdown(shutdownCtx); err != nil {
+				t.Fatalf("shutdown worker: %v", err)
+			}
+
+			wantLog := fmt.Sprintf(`"level":%q,"msg":"request trip position"`, test.logLevel.String())
+			if !bytes.Contains(logs.Bytes(), []byte(wantLog)) {
+				t.Errorf("missing log %s in %s", wantLog, &logs)
+			}
+
+			for _, span := range spans.Ended() {
+				if span.Name() != "positions.process" {
+					continue
+				}
+				if status := span.Status().Code; status != test.spanStatus {
+					t.Errorf("span status = %v, want %v", status, test.spanStatus)
+				}
+				if events := len(span.Events()); events != test.spanEvents {
+					t.Errorf("span events = %d, want %d", events, test.spanEvents)
+				}
+				if !slices.Contains(span.Attributes(), attribute.String("result", test.result)) {
+					t.Errorf("span attributes = %v, want result %q", span.Attributes(), test.result)
+				}
+				return
+			}
+			t.Error("missing positions.process span")
+		})
+	}
+}
+
 func TestWorker_ProcessesAllTasksWithConfiguredConcurrency(t *testing.T) {
 	const workers = 3
 	const taskCount = 12
@@ -607,6 +694,13 @@ type workerFixture struct {
 
 func newWorkerFixture(t *testing.T, capacity, workers int) *workerFixture {
 	t.Helper()
+	logger := slog.New(slog.NewJSONHandler(io.Discard, nil))
+	tracer := tracenoop.NewTracerProvider().Tracer("positions.test")
+	return newWorkerFixtureWithTelemetry(t, capacity, workers, logger, tracer)
+}
+
+func newWorkerFixtureWithTelemetry(t *testing.T, capacity, workers int, logger *slog.Logger, tracer trace.Tracer) *workerFixture {
+	t.Helper()
 	ctrl := gomock.NewController(t)
 	repo := NewMocktripRepository(ctrl)
 	push := NewMockpushGateway(ctrl)
@@ -621,7 +715,6 @@ func newWorkerFixture(t *testing.T, capacity, workers int) *workerFixture {
 	if err != nil {
 		t.Fatalf("create queue: %v", err)
 	}
-	logger := slog.New(slog.NewJSONHandler(io.Discard, nil))
 	metricsReader := sdkmetric.NewManualReader()
 	provider := sdkmetric.NewMeterProvider(sdkmetric.WithReader(metricsReader))
 	t.Cleanup(func() {
@@ -633,8 +726,6 @@ func newWorkerFixture(t *testing.T, capacity, workers int) *workerFixture {
 	if err != nil {
 		t.Fatalf("create position metrics: %v", err)
 	}
-	tracer := tracenoop.NewTracerProvider().Tracer("positions.test")
-
 	worker, err := positions.NewWorker(
 		queue,
 		workers,

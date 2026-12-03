@@ -235,7 +235,7 @@ func (w *Worker) process(ctx context.Context, job task) {
 
 		span.SetAttributes(attribute.String("result", result))
 
-		if requestErr != nil {
+		if requestErr != nil && result != "canceled" {
 			span.RecordError(requestErr)
 			span.SetStatus(codes.Error, "position request failed")
 		}
@@ -266,21 +266,28 @@ func (w *Worker) process(ctx context.Context, job task) {
 		job.driverID,
 		job.tripID,
 	)
+	result := requestResult(requestErr)
 
 	w.metrics.duration.Record(
 		ctx,
 		time.Since(started).Seconds(),
 		metric.WithAttributes(
-			attribute.String("result", requestResult(requestErr)),
+			attribute.String("result", result),
 		),
 	)
 
 	if requestErr != nil {
-		w.logger.ErrorContext(
+		level := slog.LevelWarn
+		if result == "canceled" {
+			level = slog.LevelDebug
+		}
+		w.logger.Log(
 			ctx,
+			level,
 			"request trip position",
 			slog.String("trip_id", job.tripID.String()),
 			slog.String("task_id", job.id.String()),
+			slog.String("result", result),
 			slog.Any("error", requestErr),
 		)
 	}
