@@ -198,7 +198,7 @@ PostgreSQL → Сканер → Приоритетная очередь → Во
 задача относится к более старой поездке, она вытесняет самую свежую ожидающую
 задачу. В остальных случаях новая задача получает `dropped`. Дропы и
 вытеснения увеличивают `tripgo.stale_checks{result="dropped"}` и
-`tripgo.position_requests{result="dropped"}` и сопровождаются логом уровня `Warn`.
+сопровождаются логом уровня `Warn`.
 
 Поездка учитывается в структуре дедупликации от постановки до завершения
 обработки. Повторная постановка в этот период получает `duplicate`.
@@ -227,7 +227,7 @@ SQL-выборки также учитываются при последующе
 | `tripgo.stale_checks{result}` | `tripgo_stale_checks_total` | Результаты постановки `queued`, `duplicate`, `dropped`, `canceled`, `closed` и дропы вытесненных задач |
 | `tripgo.position_requests.queue.size` | `tripgo_position_requests_queue_size` | Число ожидающих задач |
 | `tripgo.position_requests.workers.active` | `tripgo_position_requests_workers_active` | Число воркеров, выполняющих отправку |
-| `tripgo.position_requests{result}` | `tripgo_position_requests_total` | Результаты `success`, `error`, `timeout`, `canceled` и дропы очереди |
+| `tripgo.position_requests{result}` | `tripgo_position_requests_total` | Результаты `success`, `error`, `timeout`, `canceled` |
 | `tripgo.position_requests.duration` | `tripgo_position_requests_duration_seconds_bucket`, `_sum`, `_count` | Гистограмма длительности отправки в секундах |
 | `tripgo.positions.saved` | `tripgo_positions_saved_total` | Число координат, сохранённых после commit |
 

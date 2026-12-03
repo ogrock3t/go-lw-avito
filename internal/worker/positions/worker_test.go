@@ -175,7 +175,7 @@ func assertQueueDropMetrics(t *testing.T, reader *sdkmetric.ManualReader, queued
 	want := map[string]int64{
 		"tripgo.stale_checks/queued":       queued,
 		"tripgo.stale_checks/dropped":      dropped,
-		"tripgo.position_requests/dropped": dropped,
+		"tripgo.position_requests/dropped": 0,
 	}
 	for name, value := range want {
 		if got := counters[name]; got != value {

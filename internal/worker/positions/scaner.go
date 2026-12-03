@@ -80,14 +80,6 @@ func (w *Worker) scan(ctx context.Context) {
 		)
 
 		if result == resultDropped {
-			w.metrics.requests.Add(
-				ctx,
-				1,
-				metric.WithAttributes(
-					attribute.String("result", "dropped"),
-				),
-			)
-
 			w.logger.WarnContext(
 				ctx,
 				"position request dropped",
@@ -97,14 +89,6 @@ func (w *Worker) scan(ctx context.Context) {
 
 		if evicted != nil {
 			w.metrics.staleChecks.Add(
-				ctx,
-				1,
-				metric.WithAttributes(
-					attribute.String("result", "dropped"),
-				),
-			)
-
-			w.metrics.requests.Add(
 				ctx,
 				1,
 				metric.WithAttributes(
