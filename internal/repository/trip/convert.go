@@ -11,6 +11,7 @@ func scanTrip(row pgx.Row) (trip.Trip, error) {
 	var t trip.Trip
 	var status string
 	var finishedAt pgtype.Timestamptz
+	var lastPositionAt pgtype.Timestamptz
 
 	err := row.Scan(
 		&t.ID,
@@ -24,6 +25,7 @@ func scanTrip(row pgx.Row) (trip.Trip, error) {
 		&status,
 		&t.StartedAt,
 		&finishedAt,
+		&lastPositionAt,
 		&t.CreatedAt,
 		&t.UpdatedAt,
 	)
@@ -35,6 +37,9 @@ func scanTrip(row pgx.Row) (trip.Trip, error) {
 
 	if finishedAt.Valid {
 		t.FinishedAt = &finishedAt.Time
+	}
+	if lastPositionAt.Valid {
+		t.LastPositionAt = &lastPositionAt.Time
 	}
 
 	return t, nil

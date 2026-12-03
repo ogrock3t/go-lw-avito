@@ -21,7 +21,6 @@ import (
 	"github.com/ogrock3t/go-lw-avito/internal/infra/telemetry"
 	"github.com/ogrock3t/go-lw-avito/internal/model"
 	"github.com/ogrock3t/go-lw-avito/internal/usecase/trip/savepositions"
-	"github.com/ogrock3t/go-lw-avito/internal/worker/positions"
 )
 
 func TestSavePosition_PersistsLatePositionWithoutRewindingLastPositionAt(t *testing.T) {
@@ -31,12 +30,8 @@ func TestSavePosition_PersistsLatePositionWithoutRewindingLastPositionAt(t *test
 	cleanupTrips(t, pool, activeTrip.ID)
 	insertTrip(t, ctx, pool, activeTrip)
 
-	positionQueue, err := positions.NewQueue(1)
-	if err != nil {
-		t.Fatalf("create position queue: %v", err)
-	}
 	useCase := savepositions.NewUseCase(
-		repository, transaction.NewTxManager(pool), slog.Default(), newPositionTestMetrics(t), positionQueue,
+		repository, transaction.NewTxManager(pool), slog.Default(), newPositionTestMetrics(t), noopPositionCanceler{},
 	)
 	input := model.SavePositionsInput{
 		Latitude:   55.75,
@@ -57,6 +52,12 @@ func TestSavePosition_PersistsLatePositionWithoutRewindingLastPositionAt(t *test
 		t.Fatalf("save late position: %v", err)
 	}
 	assertLastPositionAt(t, ctx, pool, activeTrip.ID, &freshAt)
+
+	gotTrip, err := repository.GetByID(ctx, activeTrip.ID)
+	if err != nil {
+		t.Fatalf("get trip with saved positions: %v", err)
+	}
+	assertOptionalTime(t, "Trip.LastPositionAt", gotTrip.LastPositionAt, &freshAt)
 
 	positions, err := repository.ListPositions(ctx, activeTrip.ID)
 	if err != nil {
@@ -100,15 +101,11 @@ func TestSavePosition_RollsBackWhenUpdateLastPositionFails(t *testing.T) {
 
 			return updateErr
 		})
-	positionQueue, err := positions.NewQueue(1)
-	if err != nil {
-		t.Fatalf("create position queue: %v", err)
-	}
 	useCase := savepositions.NewUseCase(
-		failingRepository, transaction.NewTxManager(pool), slog.Default(), newPositionTestMetrics(t), positionQueue,
+		failingRepository, transaction.NewTxManager(pool), slog.Default(), newPositionTestMetrics(t), noopPositionCanceler{},
 	)
 
-	_, err = useCase.SavePosition(ctx, activeTrip.ID, model.SavePositionsInput{
+	_, err := useCase.SavePosition(ctx, activeTrip.ID, model.SavePositionsInput{
 		Latitude:   55.75,
 		Longitude:  37.61,
 		RecordedAt: activeTrip.StartedAt,
@@ -122,6 +119,10 @@ func TestSavePosition_RollsBackWhenUpdateLastPositionFails(t *testing.T) {
 }
 
 const countTripPositions = "SELECT count(*) FROM trip_positions WHERE trip_id = $1"
+
+type noopPositionCanceler struct{}
+
+func (noopPositionCanceler) CancelTrip(uuid.UUID) {}
 
 func assertLastPositionAt(t *testing.T, ctx context.Context, pool *pgxpool.Pool, tripID uuid.UUID, want *time.Time) {
 	t.Helper()

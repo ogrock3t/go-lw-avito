@@ -167,7 +167,7 @@ func New(ctx context.Context, cfg config.Config) (_ *Container, err error) {
 		txManager,
 		telemetryService.Logger,
 		tripMetrics,
-		positionQueue,
+		app.positionWorker,
 	)
 	getPositionsUseCase := getpositionsuc.NewUseCase(tripRepository)
 
