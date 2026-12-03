@@ -201,7 +201,7 @@ func (q *Queue) start(job task, cancel context.CancelFunc) bool {
 	return true
 }
 
-func (q *Queue) CancelTrip(tripID uuid.UUID) {
+func (q *Queue) CancelTrip(tripID uuid.UUID) bool {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 
@@ -211,20 +211,22 @@ func (q *Queue) CancelTrip(tripID uuid.UUID) {
 
 	current, exists := q.activeTasks[tripID]
 	if !exists {
-		return
+		return false
 	}
 
 	if current.cancel != nil {
 		current.cancel()
-		return
+		return false
 	}
+
+	delete(q.activeTasks, tripID)
 
 	for i := range q.tasks {
 		if q.tasks[i].id == current.id {
 			heap.Remove(&q.tasks, i)
-			break
+			return true
 		}
 	}
 
-	delete(q.activeTasks, tripID)
+	return false
 }

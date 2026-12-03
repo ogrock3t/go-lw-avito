@@ -101,7 +101,13 @@ func (w *Worker) Run(ctx context.Context) {
 }
 
 func (w *Worker) CancelTrip(tripID uuid.UUID) {
-	w.queue.CancelTrip(tripID)
+	if w.queue.CancelTrip(tripID) {
+		w.metrics.requests.Add(
+			context.Background(),
+			1,
+			metric.WithAttributes(attribute.String("result", "canceled")),
+		)
+	}
 }
 
 func (w *Worker) Start(ctx context.Context) error {
