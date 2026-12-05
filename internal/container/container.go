@@ -15,6 +15,8 @@ import (
 	"github.com/ogrock3t/go-lw-avito/internal/config"
 	"github.com/ogrock3t/go-lw-avito/internal/gateway/push"
 	api "github.com/ogrock3t/go-lw-avito/internal/generated"
+	transportgrpc "github.com/ogrock3t/go-lw-avito/internal/grpc"
+	tripgrpc "github.com/ogrock3t/go-lw-avito/internal/grpc/trip"
 	transporthttp "github.com/ogrock3t/go-lw-avito/internal/http"
 	"github.com/ogrock3t/go-lw-avito/internal/http/domainerror"
 	"github.com/ogrock3t/go-lw-avito/internal/http/health"
@@ -38,6 +40,7 @@ import (
 
 type Container struct {
 	HTTPServer *nethttp.Server
+	GRPCServer *transportgrpc.Server
 	Logger     *slog.Logger
 
 	pool      *pgxpool.Pool
@@ -218,6 +221,24 @@ func New(ctx context.Context, cfg config.Config) (_ *Container, err error) {
 		return nil, fmt.Errorf("initialize HTTP metrics: %w", err)
 	}
 
+	grpcService := tripgrpc.NewService(tripgrpc.UseCases{
+		Create: createUseCase.CreateTrip,
+		Get:    getUseCase.GetTrip,
+		Finish: finishUseCase.FinishTrip,
+		Save:   savePositionUseCase.SavePosition,
+		List:   getPositionsUseCase.ListTripPositions,
+	})
+	app.GRPCServer, err = transportgrpc.NewServer(
+		grpcService,
+		telemetryService.Logger,
+		telemetryService.TracerProvider,
+		telemetryService.MeterProvider,
+		cfg.Database.QueryTimeout,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("create gRPC server: %w", err)
+	}
+
 	router := chi.NewRouter()
 	router.Use(
 		httpmiddleware.Tracing(telemetryService.TracerProvider),
@@ -272,6 +293,14 @@ func (c *Container) Start(ctx context.Context) error {
 func (c *Container) Close(ctx context.Context) error {
 	var shutdownErr error
 
+	var grpcDone chan error
+	if c.GRPCServer != nil {
+		grpcDone = make(chan error, 1)
+		go func() {
+			grpcDone <- c.GRPCServer.Shutdown(ctx)
+		}()
+	}
+
 	if err := c.HTTPServer.Shutdown(ctx); err != nil {
 		shutdownErr = fmt.Errorf("shutdown HTTP server: %w", err)
 
@@ -287,6 +316,10 @@ func (c *Container) Close(ctx context.Context) error {
 
 	c.cancelHTTP()
 	c.httpConnections.Wait()
+
+	if grpcDone != nil {
+		shutdownErr = errors.Join(shutdownErr, <-grpcDone)
+	}
 
 	if err := c.positionWorker.Shutdown(ctx); err != nil {
 		shutdownErr = errors.Join(

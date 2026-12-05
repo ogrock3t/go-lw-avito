@@ -1,6 +1,6 @@
 # Trip Service
 
-HTTP-сервис на Go для управления поездками. Сервис создает поездки, возвращает их по `id` и завершает поездки, принимает координаты и отдает маршрут. Фоновый сканер запрашивает координаты устаревших активных поездок через Push Service. Данные хранятся в PostgreSQL.
+Сервис на Go для управления поездками по HTTP и gRPC. Сервис создает поездки, возвращает их по `id` и завершает поездки, принимает координаты и отдает маршрут. Фоновый сканер запрашивает координаты устаревших активных поездок через Push Service. Данные хранятся в PostgreSQL.
 
 ## Архитектура
 
@@ -16,13 +16,14 @@ HTTP-сервис на Go для управления поездками. Сер
 | `internal/usecase/trip/{create,get,finish,savepositions,getpositions}` | Сценарии работы с поездками и координатами |
 | `internal/http` | HTTP-обработчики, валидация, преобразование ответов и middleware |
 | `internal/http/domainerror` | Единый маппинг доменных ошибок в HTTP Problem |
+| `internal/grpc` | gRPC-сервер, обработчики, конвертация protobuf и interceptors |
 | `internal/repository/trip` | SQL-запросы и преобразование данных PostgreSQL |
 | `internal/worker/positions` | Сканер, ограниченная приоритетная очередь, пул воркеров и метрики опроса |
 | `internal/gateway/push` | HTTP-клиент Push Service |
 | `internal/infra` | Пул PostgreSQL, менеджер транзакций и OpenTelemetry |
-| `internal/generated` | Типы и серверные интерфейсы, сгенерированные из OpenAPI |
+| `internal/generated` | Типы и серверные интерфейсы из OpenAPI и Protobuf |
 
-HTTP-обработчики вызывают usecase через интерфейсы. Usecase использует доменные
+HTTP и gRPC вызывают одни и те же usecase. Usecase использует доменные
 модели и узкие интерфейсы репозитория, менеджера транзакций и бизнес-метрик.
 Конкретные реализации находятся в repository, infra, worker и gateway. Домен не зависит от
 HTTP, PostgreSQL и OpenTelemetry; usecase не зависит от транспорта и драйвера БД.
@@ -41,6 +42,7 @@ usecase определяет только нужные ему методы, по
 - Go 1.26
 - `tripgoctl`
 - PostgreSQL
+- `protoc` для генерации gRPC-кода и `grpcurl` для ручной проверки
 
 ## Быстрый запуск
 
@@ -52,7 +54,7 @@ tripgoctl connect
 
 `tripgoctl environment start` создает локальный `.env`. Файл `.env` не
 коммитится. Пример переменных лежит в `.env.example`. Окружение лабораторной
-работы 3 включает PostgreSQL, observability и Push Service. `tripgoctl connect`
+работы 4 включает PostgreSQL, observability, Push Service и Redpanda. `tripgoctl connect`
 показывает адреса сервисов и данные входа в Grafana.
 
 ```bash
@@ -63,7 +65,7 @@ make run
 ## Makefile
 
 ```bash
-make generate        # сгенерировать OpenAPI-код
+make generate        # сгенерировать OpenAPI, Protobuf, gRPC и моки
 make migrate         # алиас на migrate-up
 make migrate-up      # применить миграции
 make migrate-down    # откатить последнюю миграцию
@@ -135,8 +137,9 @@ make test-integration
 | `HTTP_READ_HEADER_TIMEOUT` | Таймаут чтения заголовков |
 | `HTTP_WRITE_TIMEOUT` | Таймаут записи ответа |
 | `HTTP_IDLE_TIMEOUT` | Таймаут неактивного соединения |
+| `GRPC_ADDR` | Адрес gRPC-сервера, по умолчанию `:9091` |
 | `LOG_LEVEL` | Уровень логирования |
-| `SHUTDOWN_TIMEOUT` | Общий таймаут остановки HTTP-сервера и фонового компонента |
+| `SHUTDOWN_TIMEOUT` | Общий таймаут остановки HTTP, gRPC и фонового компонента |
 | `DATABASE_URL` | Строка подключения к PostgreSQL |
 | `DATABASE_MAX_CONNS` | Максимум соединений в пуле |
 | `DATABASE_MIN_CONNS` | Минимум соединений в пуле |
@@ -170,6 +173,35 @@ make test-integration
 | `GET` | `/ready` | Readiness probe: проверяет PostgreSQL и возвращает `200`, если БД доступна, иначе `503` |
 
 Ошибки API возвращаются в формате `application/problem+json`.
+
+### gRPC
+
+Контракт сервиса `tripgo.trip.v1.TripService` описан в
+[`contracts/proto/trip/v1/trip_service.proto`](contracts/proto/trip/v1/trip_service.proto).
+
+| RPC | Что делает |
+|---|---|
+| `CreateTrip` | Создает поездку |
+| `GetTrip` | Возвращает поездку по `trip_id` |
+| `FinishTrip` | Завершает активную поездку |
+| `AddPosition` | Сохраняет координату активной поездки |
+| `ListPositions` | Возвращает точки маршрута по времени записи и идентификатору |
+
+| Ошибка | Код gRPC |
+|---|---|
+| Некорректный запрос | `INVALID_ARGUMENT` |
+| `ErrTripNotFound` | `NOT_FOUND` |
+| `ErrTripCompleted` | `FAILED_PRECONDITION` |
+| `ErrDriverBusy` | `ALREADY_EXISTS` |
+| Остальные ошибки | `INTERNAL` |
+
+Локальная проверка reflection и health:
+
+```bash
+grpcurl -plaintext localhost:9091 list
+grpcurl -plaintext -d '{"service":"tripgo.trip.v1.TripService"}' \
+  localhost:9091 grpc.health.v1.Health/Check
+```
 
 ## Опрос устаревших поездок
 
@@ -271,14 +303,14 @@ SQL строится через `squirrel` с placeholders `$1`, `$2`.
 Сервис обрабатывает `SIGINT` и `SIGTERM`. На остановку выделяется общий
 контекст с таймаутом `SHUTDOWN_TIMEOUT`.
 
-1. HTTP-сервер прекращает принимать новые запросы и ждёт завершения текущих.
+1. HTTP и gRPC параллельно прекращают принимать новые запросы и ждут завершения текущих. gRPC отмечает сервис как `NOT_SERVING` и вызывает `GracefulStop`.
 2. Сканер останавливается и закрывает очередь для новых задач.
 3. Воркеры дорабатывают очередь в пределах оставшегося времени.
 4. Закрываются простаивающие соединения HTTP-клиента Push Service, пул
    PostgreSQL и OpenTelemetry.
 
-При исчерпании общего таймаута контексты HTTP-запросов и отправок в Push
-Service отменяются. После отмены отправок сервис переходит к освобождению
+При исчерпании общего таймаута отменяются HTTP-запросы и отправки в Push
+Service, а оставшиеся gRPC-соединения закрываются. После отмены отправок сервис переходит к освобождению
 ресурсов, даже если воркеры ещё завершаются.
 Активные поездки с устаревшими координатами снова попадут в выборку после
 рестарта сервиса.

@@ -20,6 +20,7 @@ type Config struct {
 	ShutdownTimeout time.Duration `env:"SHUTDOWN_TIMEOUT" env-required:"true" validate:"gt=0"`
 
 	HTTP      HTTPConfig
+	GRPC      GRPCConfig
 	Database  DatabaseConfig
 	Telemetry TelemetryConfig
 	Positions PositionsConfig
@@ -32,6 +33,10 @@ type HTTPConfig struct {
 	ReadHeaderTimeout time.Duration `env:"HTTP_READ_HEADER_TIMEOUT" env-required:"true" validate:"gt=0"`
 	WriteTimeout      time.Duration `env:"HTTP_WRITE_TIMEOUT" env-required:"true" validate:"gt=0"`
 	IdleTimeout       time.Duration `env:"HTTP_IDLE_TIMEOUT" env-required:"true" validate:"gt=0"`
+}
+
+type GRPCConfig struct {
+	Addr string `env:"GRPC_ADDR" env-default:":9091" validate:"required"`
 }
 
 type DatabaseConfig struct {
