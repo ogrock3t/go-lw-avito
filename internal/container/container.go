@@ -13,8 +13,11 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/ogrock3t/go-lw-avito/internal/config"
+	"github.com/ogrock3t/go-lw-avito/internal/consumer/tripcommands"
 	"github.com/ogrock3t/go-lw-avito/internal/gateway/push"
 	api "github.com/ogrock3t/go-lw-avito/internal/generated"
+	transportgrpc "github.com/ogrock3t/go-lw-avito/internal/grpc"
+	tripgrpc "github.com/ogrock3t/go-lw-avito/internal/grpc/trip"
 	transporthttp "github.com/ogrock3t/go-lw-avito/internal/http"
 	"github.com/ogrock3t/go-lw-avito/internal/http/domainerror"
 	"github.com/ogrock3t/go-lw-avito/internal/http/health"
@@ -24,6 +27,7 @@ import (
 	gethttp "github.com/ogrock3t/go-lw-avito/internal/http/trip/get"
 	getpositionshttp "github.com/ogrock3t/go-lw-avito/internal/http/trip/getpositions"
 	savepositionshttp "github.com/ogrock3t/go-lw-avito/internal/http/trip/saveposititons"
+	"github.com/ogrock3t/go-lw-avito/internal/infra/kafka"
 	"github.com/ogrock3t/go-lw-avito/internal/infra/postgres"
 	"github.com/ogrock3t/go-lw-avito/internal/infra/postgres/transaction"
 	telemetryinfra "github.com/ogrock3t/go-lw-avito/internal/infra/telemetry"
@@ -38,14 +42,17 @@ import (
 
 type Container struct {
 	HTTPServer *nethttp.Server
+	GRPCServer *transportgrpc.Server
 	Logger     *slog.Logger
 
 	pool      *pgxpool.Pool
 	telemetry *telemetryinfra.Telemetry
 
-	pushGateway    *push.Gateway
-	positionTicker positions.Ticker
-	positionWorker *positions.Worker
+	pushGateway     *push.Gateway
+	eventProducer   *kafka.Producer
+	commandConsumer *kafka.Consumer
+	positionTicker  positions.Ticker
+	positionWorker  *positions.Worker
 
 	cancelHTTP      context.CancelFunc
 	httpConnections sync.WaitGroup
@@ -115,11 +122,20 @@ func New(ctx context.Context, cfg config.Config) (_ *Container, err error) {
 	}
 
 	app.pushGateway, err = push.NewGateway(
-		cfg.Push.HTTPURL,
+		cfg.Push.GRPCAddr,
 		cfg.Push.RequestTimeout,
+		telemetryService.TracerProvider,
+		telemetryService.MeterProvider,
 	)
 	if err != nil {
 		return nil, fmt.Errorf("create push gateway: %w", err)
+	}
+
+	app.eventProducer, err = kafka.NewProducer(
+		cfg.Broker, telemetryService.Logger, telemetryService.TracerProvider, telemetryService.MeterProvider,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("create event producer: %w", err)
 	}
 
 	app.positionTicker, err = positions.NewTicker(
@@ -155,12 +171,23 @@ func New(ctx context.Context, cfg config.Config) (_ *Container, err error) {
 		telemetryService.Logger,
 		tripMetrics,
 	)
+	commandHandler := tripcommands.NewHandler(
+		createUseCase, app.eventProducer, cfg.Broker.CommandsDLQTopic, cfg.Database.QueryTimeout, app.Logger,
+	)
+	app.commandConsumer, err = kafka.NewConsumer(
+		ctx, cfg.Broker, commandHandler.Handle, app.Logger, telemetryService.TracerProvider, telemetryService.MeterProvider,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("create commands consumer: %w", err)
+	}
+
 	getUseCase := getuc.NewUseCase(tripRepository)
 	finishUseCase := finishuc.NewUseCase(
 		tripRepository,
 		txManager,
 		telemetryService.Logger,
 		tripMetrics,
+		app.eventProducer,
 	)
 	savePositionUseCase := savepositionsuc.NewUseCase(
 		tripRepository,
@@ -218,6 +245,24 @@ func New(ctx context.Context, cfg config.Config) (_ *Container, err error) {
 		return nil, fmt.Errorf("initialize HTTP metrics: %w", err)
 	}
 
+	grpcService := tripgrpc.NewService(tripgrpc.UseCases{
+		Create: createUseCase.CreateTrip,
+		Get:    getUseCase.GetTrip,
+		Finish: finishUseCase.FinishTrip,
+		Save:   savePositionUseCase.SavePosition,
+		List:   getPositionsUseCase.ListTripPositions,
+	})
+	app.GRPCServer, err = transportgrpc.NewServer(
+		grpcService,
+		telemetryService.Logger,
+		telemetryService.TracerProvider,
+		telemetryService.MeterProvider,
+		cfg.Database.QueryTimeout,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("create gRPC server: %w", err)
+	}
+
 	router := chi.NewRouter()
 	router.Use(
 		httpmiddleware.Tracing(telemetryService.TracerProvider),
@@ -265,12 +310,30 @@ func (c *Container) Start(ctx context.Context) error {
 	if err := c.positionWorker.Start(ctx); err != nil {
 		return fmt.Errorf("start position worker: %w", err)
 	}
+	if c.commandConsumer != nil {
+		c.commandConsumer.Start(ctx)
+	}
 
 	return nil
 }
 
 func (c *Container) Close(ctx context.Context) error {
 	var shutdownErr error
+	var consumerDone chan error
+	if c.commandConsumer != nil {
+		consumerDone = make(chan error, 1)
+		go func() {
+			consumerDone <- c.commandConsumer.Close(ctx)
+		}()
+	}
+
+	var grpcDone chan error
+	if c.GRPCServer != nil {
+		grpcDone = make(chan error, 1)
+		go func() {
+			grpcDone <- c.GRPCServer.Shutdown(ctx)
+		}()
+	}
 
 	if err := c.HTTPServer.Shutdown(ctx); err != nil {
 		shutdownErr = fmt.Errorf("shutdown HTTP server: %w", err)
@@ -288,6 +351,10 @@ func (c *Container) Close(ctx context.Context) error {
 	c.cancelHTTP()
 	c.httpConnections.Wait()
 
+	if grpcDone != nil {
+		shutdownErr = errors.Join(shutdownErr, <-grpcDone)
+	}
+
 	if err := c.positionWorker.Shutdown(ctx); err != nil {
 		shutdownErr = errors.Join(
 			shutdownErr,
@@ -295,9 +362,14 @@ func (c *Container) Close(ctx context.Context) error {
 		)
 	}
 
+	if consumerDone != nil {
+		shutdownErr = errors.Join(shutdownErr, <-consumerDone)
+		c.commandConsumer = nil
+	}
+
 	if err := c.closeResources(ctx); err != nil {
 		c.Logger.Warn(
-			"failed to shut down telemetry",
+			"failed to close service resources",
 			slog.Any("error", err),
 		)
 	}
@@ -306,6 +378,8 @@ func (c *Container) Close(ctx context.Context) error {
 }
 
 func (c *Container) closeResources(ctx context.Context) error {
+	var closeErr error
+
 	if c.cancelHTTP != nil {
 		c.cancelHTTP()
 	}
@@ -315,7 +389,19 @@ func (c *Container) closeResources(ctx context.Context) error {
 	}
 
 	if c.pushGateway != nil {
-		c.pushGateway.CloseIdleConnections()
+		if err := c.pushGateway.Close(); err != nil {
+			closeErr = fmt.Errorf("close push gateway: %w", err)
+		}
+	}
+
+	if c.commandConsumer != nil {
+		if err := c.commandConsumer.Close(ctx); err != nil {
+			closeErr = errors.Join(closeErr, err)
+		}
+	}
+
+	if c.eventProducer != nil {
+		c.eventProducer.Close()
 	}
 
 	if c.pool != nil {
@@ -323,8 +409,8 @@ func (c *Container) closeResources(ctx context.Context) error {
 	}
 
 	if err := c.telemetry.Shutdown(ctx); err != nil {
-		return fmt.Errorf("shutdown telemetry: %w", err)
+		closeErr = errors.Join(closeErr, fmt.Errorf("shutdown telemetry: %w", err))
 	}
 
-	return nil
+	return closeErr
 }

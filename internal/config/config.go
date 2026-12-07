@@ -20,10 +20,12 @@ type Config struct {
 	ShutdownTimeout time.Duration `env:"SHUTDOWN_TIMEOUT" env-required:"true" validate:"gt=0"`
 
 	HTTP      HTTPConfig
+	GRPC      GRPCConfig
 	Database  DatabaseConfig
 	Telemetry TelemetryConfig
 	Positions PositionsConfig
 	Push      PushConfig
+	Broker    BrokerConfig
 }
 
 type HTTPConfig struct {
@@ -32,6 +34,10 @@ type HTTPConfig struct {
 	ReadHeaderTimeout time.Duration `env:"HTTP_READ_HEADER_TIMEOUT" env-required:"true" validate:"gt=0"`
 	WriteTimeout      time.Duration `env:"HTTP_WRITE_TIMEOUT" env-required:"true" validate:"gt=0"`
 	IdleTimeout       time.Duration `env:"HTTP_IDLE_TIMEOUT" env-required:"true" validate:"gt=0"`
+}
+
+type GRPCConfig struct {
+	Addr string `env:"GRPC_ADDR" env-default:":9091" validate:"required"`
 }
 
 type DatabaseConfig struct {
@@ -59,8 +65,19 @@ type PositionsConfig struct {
 }
 
 type PushConfig struct {
-	HTTPURL        string        `env:"PUSH_HTTP_URL" env-required:"true" validate:"required,http_url"`
+	GRPCAddr       string        `env:"PUSH_GRPC_ADDR" env-required:"true" validate:"required"`
 	RequestTimeout time.Duration `env:"PUSH_REQUEST_TIMEOUT" env-default:"1s" validate:"gt=0"`
+}
+
+type BrokerConfig struct {
+	Brokers          []string      `env:"BROKER_BROKERS" env-required:"true" validate:"min=1,dive,required"`
+	EventsTopic      string        `env:"TRIP_EVENTS_TOPIC" env-default:"trip.events.v1" validate:"required"`
+	PublishTimeout   time.Duration `env:"BROKER_PUBLISH_TIMEOUT" env-default:"1s" validate:"gt=0"`
+	CommandsTopic    string        `env:"TRIP_COMMANDS_TOPIC" env-default:"trip.commands.v1" validate:"required,nefield=CommandsDLQTopic"`
+	CommandsDLQTopic string        `env:"TRIP_COMMANDS_DLQ_TOPIC" env-default:"trip.commands.v1.dlq" validate:"required"`
+	ConsumerGroup    string        `env:"CONSUMER_GROUP" env-default:"trip-service" validate:"required"`
+	ConsumerWorkers  int           `env:"CONSUMER_WORKERS" env-default:"4" validate:"gte=1,lte=8"`
+	ConsumerTimeout  time.Duration `env:"CONSUMER_REQUEST_TIMEOUT" env-default:"2s" validate:"gt=0"`
 }
 
 func Load() (Config, error) {

@@ -1,6 +1,10 @@
 package create
 
-import "github.com/google/uuid"
+import (
+	"github.com/google/uuid"
+
+	"github.com/ogrock3t/go-lw-avito/internal/model"
+)
 
 type ValidationError struct {
 	Field  string
@@ -55,7 +59,7 @@ func validateCreateTripRequest(body createTripRequest) error {
 		return newValidationError("price", "is required")
 	}
 
-	if *body.Price < 0 {
+	if !model.ValidPrice(*body.Price) {
 		return newValidationError("price", "must be non-negative")
 	}
 
@@ -67,7 +71,7 @@ func validateCoordinatesRequest(name string, coordinates coordinatesRequest) err
 		return newValidationError(name+".latitude", "is required")
 	}
 
-	if !validLatitude(*coordinates.Latitude) {
+	if !model.ValidLatitude(*coordinates.Latitude) {
 		return newValidationError(name+".latitude", "must be between -90 and 90")
 	}
 
@@ -75,17 +79,9 @@ func validateCoordinatesRequest(name string, coordinates coordinatesRequest) err
 		return newValidationError(name+".longitude", "is required")
 	}
 
-	if !validLongitude(*coordinates.Longitude) {
+	if !model.ValidLongitude(*coordinates.Longitude) {
 		return newValidationError(name+".longitude", "must be between -180 and 180")
 	}
 
 	return nil
-}
-
-func validLatitude(value float64) bool {
-	return value >= -90 && value <= 90
-}
-
-func validLongitude(value float64) bool {
-	return value >= -180 && value <= 180
 }

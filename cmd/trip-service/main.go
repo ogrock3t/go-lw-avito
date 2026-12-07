@@ -5,18 +5,23 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
+	"sync"
 	"syscall"
+
+	"google.golang.org/grpc"
 
 	"github.com/ogrock3t/go-lw-avito/internal/config"
 	"github.com/ogrock3t/go-lw-avito/internal/container"
+	"github.com/ogrock3t/go-lw-avito/internal/infra/telemetry"
 )
 
 func main() {
 	if err := run(); err != nil {
-		bootstrapLogger := slog.New(slog.NewJSONHandler(os.Stderr, nil))
+		bootstrapLogger := telemetry.NewBootstrapLogger()
 
 		bootstrapLogger.Error("service stopped with error", slog.Any("error", err))
 
@@ -39,7 +44,7 @@ func run() (runErr error) {
 
 	logger := app.Logger
 
-	var serverDone chan struct{}
+	var servers sync.WaitGroup
 
 	defer func() {
 		shutdownCtx, cancel := context.WithTimeout(
@@ -55,10 +60,7 @@ func run() (runErr error) {
 			)
 		}
 
-		if serverDone != nil {
-			<-serverDone
-		}
-
+		servers.Wait()
 		logger.Info("service stopped")
 	}()
 
@@ -70,27 +72,35 @@ func run() (runErr error) {
 		return err
 	}
 
-	serverErrCh := make(chan error, 1)
-	serverDone = make(chan struct{})
+	var listenerConfig net.ListenConfig
+	grpcListener, err := listenerConfig.Listen(ctx, "tcp", cfg.GRPC.Addr)
+	if err != nil {
+		return fmt.Errorf("listen gRPC on %s: %w", cfg.GRPC.Addr, err)
+	}
 
-	go func() {
-		defer close(serverDone)
+	serverErrCh := make(chan error, 2)
 
+	servers.Go(func() {
 		logger.Info(
 			"starting HTTP server",
 			slog.String("http_addr", cfg.HTTP.Addr),
 		)
+		err := app.HTTPServer.ListenAndServe()
+		serverErrCh <- serverError("HTTP", err, http.ErrServerClosed)
+	})
 
-		serverErrCh <- app.HTTPServer.ListenAndServe()
-	}()
+	servers.Go(func() {
+		logger.Info(
+			"starting gRPC server",
+			slog.String("grpc_addr", grpcListener.Addr().String()),
+		)
+		err := app.GRPCServer.Serve(grpcListener)
+		serverErrCh <- serverError("gRPC", err, grpc.ErrServerStopped)
+	})
 
 	select {
 	case err := <-serverErrCh:
-		if err != nil && !errors.Is(err, http.ErrServerClosed) {
-			return fmt.Errorf("serve HTTP: %w", err)
-		}
-
-		return nil
+		return err
 
 	case sig := <-shutdownCh:
 		logger.Info(
@@ -100,4 +110,11 @@ func run() (runErr error) {
 
 		return nil
 	}
+}
+
+func serverError(protocol string, err, closed error) error {
+	if err == nil || errors.Is(err, closed) {
+		return nil
+	}
+	return fmt.Errorf("serve %s: %w", protocol, err)
 }
