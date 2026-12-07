@@ -75,7 +75,16 @@ func TestUseCase_FinishTrip_ActiveTripSuccess(t *testing.T) {
 			t.Error("completed counter incremented before commit")
 		}
 	})
-	useCase := finish.NewUseCase(repo, txManager, slog.New(slog.NewJSONHandler(&logs, nil)), metrics)
+	publisher := NewMocktripCompletedPublisher(ctrl)
+	publisher.EXPECT().PublishTripCompleted(gomock.Any(), gomock.Any()).Do(func(_ context.Context, got trip.Trip) {
+		if !committed {
+			t.Error("published event before commit")
+		}
+		if !reflect.DeepEqual(got, updatedTrip) {
+			t.Errorf("published trip = %+v, want %+v", got, updatedTrip)
+		}
+	})
+	useCase := finish.NewUseCase(repo, txManager, slog.New(slog.NewJSONHandler(&logs, nil)), metrics, publisher)
 
 	finished, err := useCase.FinishTrip(context.Background(), tripID)
 	if err != nil {
@@ -143,7 +152,8 @@ func TestUseCase_FinishTrip_CommitFailureDoesNotLogSuccess(t *testing.T) {
 			return commitErr
 		},
 	)
-	uc := finish.NewUseCase(repo, txManager, slog.New(slog.NewJSONHandler(&logs, nil)), NewMocktripMetrics(ctrl))
+	uc := finish.NewUseCase(repo, txManager, slog.New(slog.NewJSONHandler(&logs, nil)),
+		NewMocktripMetrics(ctrl), NewMocktripCompletedPublisher(ctrl))
 	_, err := uc.FinishTrip(context.Background(), tripID)
 	if !errors.Is(err, commitErr) || logs.Len() != 0 {
 		t.Errorf("error = %v, logs = %s; want commit error without success event", err, logs.String())
@@ -180,7 +190,8 @@ func TestUseCase_FinishTrip_CompletedTrip(t *testing.T) {
 	gomock.InOrder(txCall, getCall)
 
 	var logs bytes.Buffer
-	useCase := finish.NewUseCase(repo, txManager, slog.New(slog.NewJSONHandler(&logs, nil)), NewMocktripMetrics(ctrl))
+	useCase := finish.NewUseCase(repo, txManager, slog.New(slog.NewJSONHandler(&logs, nil)),
+		NewMocktripMetrics(ctrl), NewMocktripCompletedPublisher(ctrl))
 
 	finished, err := useCase.FinishTrip(context.Background(), tripID)
 	if !errors.Is(err, trip.ErrTripCompleted) {
@@ -210,7 +221,8 @@ func TestUseCase_FinishTrip_HistoryFailureDoesNotIncrementCounter(t *testing.T) 
 		},
 	)
 	var logs bytes.Buffer
-	uc := finish.NewUseCase(repo, txManager, slog.New(slog.NewJSONHandler(&logs, nil)), NewMocktripMetrics(ctrl))
+	uc := finish.NewUseCase(repo, txManager, slog.New(slog.NewJSONHandler(&logs, nil)),
+		NewMocktripMetrics(ctrl), NewMocktripCompletedPublisher(ctrl))
 	_, err := uc.FinishTrip(context.Background(), tripID)
 	if !errors.Is(err, repositoryErr) {
 		t.Errorf("error = %v, want history insert error", err)

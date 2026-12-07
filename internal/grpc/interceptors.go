@@ -69,7 +69,7 @@ func metricsRPC(meter metric.Meter) (grpc.UnaryServerInterceptor, error) {
 	if err != nil {
 		return nil, fmt.Errorf("create request counter: %w", err)
 	}
-	duration, err := meter.Float64Histogram("tripgo.grpc.request.duration", metric.WithUnit("s"))
+	duration, err := meter.Float64Histogram("rpc.server.duration", metric.WithUnit("s"))
 	if err != nil {
 		return nil, fmt.Errorf("create duration histogram: %w", err)
 	}

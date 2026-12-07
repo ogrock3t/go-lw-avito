@@ -5,7 +5,6 @@ package container
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"io"
 	"log/slog"
@@ -23,10 +22,14 @@ import (
 	metricnoop "go.opentelemetry.io/otel/metric/noop"
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+	tracenoop "go.opentelemetry.io/otel/trace/noop"
 	"go.uber.org/goleak"
 	"go.uber.org/mock/gomock"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/stats"
 
 	"github.com/ogrock3t/go-lw-avito/internal/gateway/push"
+	pushv1 "github.com/ogrock3t/go-lw-avito/internal/generated/push/v1"
 	"github.com/ogrock3t/go-lw-avito/internal/infra/telemetry"
 	"github.com/ogrock3t/go-lw-avito/internal/model"
 	"github.com/ogrock3t/go-lw-avito/internal/worker/positions"
@@ -66,24 +69,20 @@ func TestContainer_CloseDrainsHTTPThenWorkersBeforeClosingResources(t *testing.T
 	releasePush := make(chan struct{})
 	pushFinished := make(chan uuid.UUID, 2)
 	pushConnectionClosed := make(chan struct{})
-	var connectionClosed sync.Once
-	pushServer := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		var body struct {
-			Data map[string]string `json:"data"`
-		}
-		if decodeErr := json.NewDecoder(r.Body).Decode(&body); decodeErr != nil {
-			t.Errorf("decode push request: %v", decodeErr)
-			w.WriteHeader(http.StatusBadRequest)
-			return
-		}
-		tripID := body.Data["trip_id"]
+	pushListener, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pushServer := grpc.NewServer(grpc.StatsHandler(&pushConnStats{closed: pushConnectionClosed}))
+	pushv1.RegisterPushServiceServer(pushServer, shutdownPushService{send: func(ctx context.Context, req *pushv1.SendPushRequest) (*pushv1.SendPushResponse, error) {
+		tripID := req.GetData()["trip_id"]
 		if tripID == running.TripID.String() {
 			close(pushStarted)
 			select {
 			case <-releasePush:
-			case <-r.Context().Done():
+			case <-ctx.Done():
 				t.Error("active push canceled before the shutdown deadline")
-				return
+				return nil, ctx.Err()
 			}
 		} else if tripID != pending.TripID.String() {
 			t.Errorf("unexpected push trip = %s", tripID)
@@ -94,28 +93,29 @@ func TestContainer_CloseDrainsHTTPThenWorkersBeforeClosingResources(t *testing.T
 		default:
 			t.Error("push completed before the scanner stopped")
 		}
-		connection, acquireErr := pool.Acquire(r.Context())
+		connection, acquireErr := pool.Acquire(ctx)
 		if connection != nil {
 			connection.Release()
 		}
 		if !errors.Is(acquireErr, connectErr) {
 			t.Errorf("database pool unavailable while draining workers: %v", acquireErr)
 		}
-		w.WriteHeader(http.StatusAccepted)
 		pushFinished <- uuid.MustParse(tripID)
-	}))
-	pushServer.Config.ConnState = func(_ net.Conn, state http.ConnState) {
-		if state == http.StateClosed {
-			connectionClosed.Do(func() { close(pushConnectionClosed) })
+		return &pushv1.SendPushResponse{}, nil
+	}})
+	t.Cleanup(pushServer.Stop)
+	go func() {
+		if err := pushServer.Serve(pushListener); err != nil && !errors.Is(err, grpc.ErrServerStopped) {
+			t.Errorf("serve push gRPC: %v", err)
 		}
-	}
-	pushServer.Start()
-	t.Cleanup(pushServer.Close)
-	gateway, err := push.NewGateway(pushServer.URL, 5*time.Second)
+	}()
+	gateway, err := push.NewGateway(
+		pushListener.Addr().String(), 5*time.Second, tracenoop.NewTracerProvider(), metricnoop.NewMeterProvider(),
+	)
 	if err != nil {
 		t.Fatalf("create push gateway: %v", err)
 	}
-	t.Cleanup(gateway.CloseIdleConnections)
+	t.Cleanup(func() { _ = gateway.Close() })
 
 	telemetryService, resourcesClosed := newShutdownTelemetry(t, pool, pushConnectionClosed)
 	queue, err := positions.NewQueue(2)
@@ -352,6 +352,32 @@ func TestContainer_CloseDeadlineCancelsHTTPWithoutWaitingForPush(t *testing.T) {
 	}
 	waitShutdownEvent(t, scannerStopped)
 	waitShutdownEvent(t, requestDone)
+}
+
+type shutdownPushService struct {
+	pushv1.UnimplementedPushServiceServer
+	send func(context.Context, *pushv1.SendPushRequest) (*pushv1.SendPushResponse, error)
+}
+
+func (s shutdownPushService) SendPush(ctx context.Context, req *pushv1.SendPushRequest) (*pushv1.SendPushResponse, error) {
+	return s.send(ctx, req)
+}
+
+type pushConnStats struct {
+	closed chan struct{}
+	once   sync.Once
+}
+
+func (*pushConnStats) TagRPC(ctx context.Context, _ *stats.RPCTagInfo) context.Context { return ctx }
+func (*pushConnStats) HandleRPC(context.Context, stats.RPCStats)                       {}
+func (*pushConnStats) TagConn(ctx context.Context, _ *stats.ConnTagInfo) context.Context {
+	return ctx
+}
+
+func (s *pushConnStats) HandleConn(_ context.Context, event stats.ConnStats) {
+	if _, ok := event.(*stats.ConnEnd); ok {
+		s.once.Do(func() { close(s.closed) })
+	}
 }
 
 func newShutdownPool(t *testing.T, ctx context.Context) (*pgxpool.Pool, error) {

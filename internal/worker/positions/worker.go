@@ -235,7 +235,7 @@ func (w *Worker) process(ctx context.Context, job task) {
 
 		span.SetAttributes(attribute.String("result", result))
 
-		if requestErr != nil && result != "canceled" {
+		if requestErr != nil && result != string(resultCanceled) {
 			span.RecordError(requestErr)
 			span.SetStatus(codes.Error, "position request failed")
 		}
@@ -278,7 +278,7 @@ func (w *Worker) process(ctx context.Context, job task) {
 
 	if requestErr != nil {
 		level := slog.LevelWarn
-		if result == "canceled" {
+		if result == string(resultCanceled) {
 			level = slog.LevelDebug
 		}
 		w.logger.Log(
@@ -300,7 +300,7 @@ func requestResult(err error) string {
 	case errors.Is(err, context.DeadlineExceeded):
 		return "timeout"
 	case errors.Is(err, context.Canceled):
-		return "canceled"
+		return string(resultCanceled)
 	default:
 		return "error"
 	}

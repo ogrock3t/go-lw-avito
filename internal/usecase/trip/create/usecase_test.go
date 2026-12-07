@@ -210,3 +210,58 @@ func TestUseCase_CreateTrip_HistoryFailureDoesNotIncrementCounter(t *testing.T) 
 		t.Errorf("error = %v, want history insert error", err)
 	}
 }
+
+func TestUseCase_CreateTripFromCommand(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		duplicate bool
+		createErr error
+	}{
+		{name: "new command"},
+		{name: "duplicate command", duplicate: true},
+		{name: "driver busy", createErr: trip.ErrDriverBusy},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			repo := NewMocktripRepository(ctrl)
+			txManager := NewMocktxManager(ctrl)
+			metrics := NewMocktripMetrics(ctrl)
+			txCtx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			txManager.EXPECT().Do(t.Context(), gomock.Any()).DoAndReturn(
+				func(_ context.Context, fn func(context.Context) error) error { return fn(txCtx) },
+			)
+
+			commandID := uuid.New()
+			var reservedTrip uuid.UUID
+			mark := repo.EXPECT().TryMarkCommandProcessed(txCtx, commandID, gomock.Any()).
+				Do(func(_ context.Context, _, tripID uuid.UUID) { reservedTrip = tripID }).
+				Return(!tc.duplicate, nil)
+			if !tc.duplicate {
+				createTrip := repo.EXPECT().Create(txCtx, gomock.Any()).After(mark).
+					Do(func(_ context.Context, got trip.Trip) {
+						if got.ID != reservedTrip || got.ID == uuid.Nil {
+							t.Errorf("created trip ID = %v, reserved ID = %v", got.ID, reservedTrip)
+						}
+					}).Return(tc.createErr)
+				if tc.createErr == nil {
+					history := repo.EXPECT().CreateStatusHistory(txCtx, gomock.Any()).After(createTrip).
+						Do(func(_ context.Context, got trip.StatusHistory) {
+							if got.TripID != reservedTrip {
+								t.Errorf("history trip = %v, want %v", got.TripID, reservedTrip)
+							}
+						}).Return(nil)
+					metrics.EXPECT().TripCreated(t.Context()).After(history)
+				}
+			}
+
+			useCase := create.NewUseCase(repo, txManager, slog.New(slog.NewJSONHandler(&bytes.Buffer{}, nil)), metrics)
+			duplicate, err := useCase.CreateTripFromCommand(t.Context(), commandID, model.CreateTripInput{
+				UserID: uuid.New(), DriverID: uuid.New(),
+			})
+			if duplicate != tc.duplicate || !errors.Is(err, tc.createErr) {
+				t.Errorf("duplicate = %v, error = %v, want %v, %v", duplicate, err, tc.duplicate, tc.createErr)
+			}
+		})
+	}
+}

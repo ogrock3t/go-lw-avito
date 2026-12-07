@@ -16,11 +16,12 @@ import (
 
 	"github.com/ogrock3t/go-lw-avito/internal/config"
 	"github.com/ogrock3t/go-lw-avito/internal/container"
+	"github.com/ogrock3t/go-lw-avito/internal/infra/telemetry"
 )
 
 func main() {
 	if err := run(); err != nil {
-		bootstrapLogger := slog.New(slog.NewJSONHandler(os.Stderr, nil))
+		bootstrapLogger := telemetry.NewBootstrapLogger()
 
 		bootstrapLogger.Error("service stopped with error", slog.Any("error", err))
 

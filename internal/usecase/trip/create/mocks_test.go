@@ -13,6 +13,7 @@ import (
 	context "context"
 	reflect "reflect"
 
+	uuid "github.com/google/uuid"
 	trip "github.com/ogrock3t/go-lw-avito/internal/domain/trip"
 	gomock "go.uber.org/mock/gomock"
 )
@@ -67,6 +68,21 @@ func (m *MocktripRepository) CreateStatusHistory(ctx context.Context, history tr
 func (mr *MocktripRepositoryMockRecorder) CreateStatusHistory(ctx, history any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "CreateStatusHistory", reflect.TypeOf((*MocktripRepository)(nil).CreateStatusHistory), ctx, history)
+}
+
+// TryMarkCommandProcessed mocks base method.
+func (m *MocktripRepository) TryMarkCommandProcessed(ctx context.Context, commandID, tripID uuid.UUID) (bool, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "TryMarkCommandProcessed", ctx, commandID, tripID)
+	ret0, _ := ret[0].(bool)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// TryMarkCommandProcessed indicates an expected call of TryMarkCommandProcessed.
+func (mr *MocktripRepositoryMockRecorder) TryMarkCommandProcessed(ctx, commandID, tripID any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "TryMarkCommandProcessed", reflect.TypeOf((*MocktripRepository)(nil).TryMarkCommandProcessed), ctx, commandID, tripID)
 }
 
 // MocktxManager is a mock of txManager interface.

@@ -19,7 +19,8 @@
 | `internal/grpc` | gRPC-сервер, обработчики, конвертация protobuf и interceptors |
 | `internal/repository/trip` | SQL-запросы и преобразование данных PostgreSQL |
 | `internal/worker/positions` | Сканер, ограниченная приоритетная очередь, пул воркеров и метрики опроса |
-| `internal/gateway/push` | HTTP-клиент Push Service |
+| `internal/gateway/push` | gRPC-клиент Push Service |
+| `internal/infra/kafka` | Публикация событий в Redpanda |
 | `internal/infra` | Пул PostgreSQL, менеджер транзакций и OpenTelemetry |
 | `internal/generated` | Типы и серверные интерфейсы из OpenAPI и Protobuf |
 
@@ -72,7 +73,7 @@ make migrate-down    # откатить последнюю миграцию
 make migrate-status  # показать статус миграций
 make run             # запустить сервис
 make test            # unit-тесты с race detector и итоговым покрытием
-make test-integration # интеграционные тесты репозитория и telemetry пула с PostgreSQL
+make test-integration # интеграционные тесты с PostgreSQL и Redpanda
 make lint            # проверить код линтером
 ```
 
@@ -82,8 +83,8 @@ make lint            # проверить код линтером
 
 ## Тестирование
 
-Unit-тесты запускаются без PostgreSQL. Тесты HTTP-гейтвея и остановки приложения
-поднимают локальные HTTP-серверы.
+Unit-тесты запускаются без PostgreSQL. Тесты Push-гейтвея поднимают локальный
+gRPC-сервер. Тесты остановки приложения проверяют HTTP и gRPC.
 
 ```bash
 make test
@@ -109,7 +110,7 @@ make test
 go test -race -cover ./internal/domain/... ./internal/usecase/...
 ```
 
-Integration-тесты используют реальный PostgreSQL из окружения курса. Перед
+Интеграционные тесты используют PostgreSQL и Redpanda из окружения курса. Перед
 запуском нужно поднять окружение и применить миграции:
 
 ```bash
@@ -119,12 +120,13 @@ make migrate
 make test-integration
 ```
 
-`make test-integration` загружает `DATABASE_URL` из `.env` и запускает тесты
-репозитория и инструментированного пула с тегом `integration`, флагами `-race`
-и `-count=2`. Тесты проверяют операции с поездками, откат транзакции при ошибке
-вставки истории, сохранение запоздалых координат, откат сохранения координаты,
-выборку устаревших поездок и DB telemetry. Они создают и удаляют собственные данные;
-тест пула использует временную таблицу. Запускать Go-сервис для тестов не нужно.
+`make test-integration` загружает `DATABASE_URL` и `BROKER_BROKERS` из `.env`
+и запускает тесты с тегом `integration`, флагами `-race` и `-count=2`.
+Тесты проверяют операции с поездками, откат транзакций, сохранение запоздалых
+координат, выборку устаревших поездок и DB telemetry. Kafka-тест запускает
+consumer с отдельными топиками и группой, проверяет создание поездки в БД,
+обработку дубля, отправку битой команды в DLQ и коммит оффсета следующей команды.
+Тесты сами создают и удаляют свои данные. Запускать Go-сервис для тестов не нужно.
 
 Проверка линтером выполняется командой `make lint`.
 
@@ -155,8 +157,16 @@ make test-integration
 | `POSITION_STALE_AFTER` | Допустимый возраст последней координаты или начала поездки, по умолчанию `60s` |
 | `POSITION_WORKERS` | Число воркеров, по умолчанию `4` |
 | `POSITION_QUEUE_SIZE` | Максимальное число ожидающих задач, по умолчанию `100` |
-| `PUSH_HTTP_URL` | Обязательный базовый HTTP-адрес Push Service из `.env`, созданного `tripgoctl` |
+| `PUSH_GRPC_ADDR` | Обязательный gRPC-адрес Push Service из `.env`, созданного `tripgoctl` |
 | `PUSH_REQUEST_TIMEOUT` | Таймаут одной отправки в Push Service, по умолчанию `1s` |
+| `BROKER_BROKERS` | Обязательные адреса Kafka-брокеров через запятую |
+| `TRIP_EVENTS_TOPIC` | Топик событий поездок, по умолчанию `trip.events.v1` |
+| `BROKER_PUBLISH_TIMEOUT` | Таймаут ожидания подтверждения публикации, по умолчанию `1s` |
+| `TRIP_COMMANDS_TOPIC` | Топик команд, по умолчанию `trip.commands.v1` |
+| `TRIP_COMMANDS_DLQ_TOPIC` | Топик необработанных команд, по умолчанию `trip.commands.v1.dlq` |
+| `CONSUMER_GROUP` | Группа consumer, по умолчанию `trip-service` |
+| `CONSUMER_WORKERS` | Максимум параллельно обрабатываемых партиций, от 1 до 8, по умолчанию 4 |
+| `CONSUMER_REQUEST_TIMEOUT` | Таймаут коммита оффсетов и запроса лага, по умолчанию `2s` |
 
 Периоды, таймауты, размер очереди и число воркеров должны быть положительными.
 
@@ -203,6 +213,60 @@ grpcurl -plaintext -d '{"service":"tripgo.trip.v1.TripService"}' \
   localhost:9091 grpc.health.v1.Health/Check
 ```
 
+## Событие о завершении поездки
+
+После успешного коммита завершения поездки сервис публикует JSON в
+`trip.events.v1` с ключом `trip_id`. Заголовок `event_type` содержит
+`trip.completed`, `content-type` — `application/json`. UUID в заголовке
+`event_id` совпадает с UUID в теле события.
+
+Если сервис остановится между коммитом и публикацией или брокер окажется
+недоступен, событие может потеряться. При ошибке публикации сервис пишет лог
+`Error` и увеличивает `tripgo.events.published{result="error"}`. Поездка
+остаётся завершённой, HTTP возвращает `200`.
+
+## Команды создания поездок
+
+Consumer читает JSON из `trip.commands.v1` группой `trip-service`. При
+публикации команды в Redpanda Console укажи `driver_id` в ключе сообщения
+и добавь заголовок `content-type` со значением `application/json`.
+Команды одной партиции обрабатываются последовательно. Разные партиции
+обрабатываются параллельно в пределах `CONSUMER_WORKERS` и коммитят оффсеты
+независимо друг от друга.
+
+Вставка `command_id` в `processed_commands`, создание поездки и запись
+истории статуса идут в одной транзакции. Повторный `command_id` получает
+результат `duplicate`. Новый `command_id` для занятого водителя уходит в DLQ.
+
+В `trip.commands.v1.dlq` попадает исходное сообщение с заголовками
+`dlq.reason`, `dlq.error`, `dlq.original_topic`, `dlq.original_partition`,
+`dlq.original_offset` и `dlq.occurred_at`. При ошибке обработки consumer
+сразу отправляет команду в DLQ. Оффсет коммитится после создания поездки,
+распознавания дубля или подтверждения записи в DLQ. Если Kafka не подтвердит
+запись в DLQ или коммит оффсета, возможна повторная доставка.
+
+При остановке consumer перестаёт брать новые команды и завершает начатую
+обработку в пределах общего таймаута.
+
+## Метрики gRPC и Kafka
+
+| Метрика OpenTelemetry | Тип | Лейблы | Что показывает |
+| --- | --- | --- | --- |
+| `rpc.server.duration` | Гистограмма, секунды | `rpc.method`, `rpc.grpc.status_code` | Длительность входящих gRPC-запросов |
+| `tripgo.grpc.requests` | Счётчик | `rpc.method`, `rpc.grpc.status_code` | Количество входящих gRPC-запросов |
+| `rpc.client.duration` | Гистограмма, секунды | `rpc.method`, `rpc.grpc.status_code` | Длительность исходящих gRPC-вызовов Push Service |
+| `messaging.publish.duration` | Гистограмма, секунды | `messaging.destination.name` | Время ожидания результата публикации в Kafka по топикам |
+| `tripgo.events.published` | Счётчик | `event_type`, `result` | Результат публикации события. `ok` означает успех, `error` — ошибку публикации |
+| `tripgo.commands.consumed` | Счётчик | `result` | Результат обработки команды. `ok` — поездка создана, `duplicate` — команда уже обработана, `dlq` — сообщение отправлено в DLQ |
+| `tripgo.consumer.lag` | Gauge | — | Количество сообщений, оставшихся до конца топика по закоммиченным оффсетам группы |
+
+gRPC передаёт W3C TraceContext через метаданные, а Kafka через заголовки
+`traceparent` и `tracestate`. Если отправитель передал контекст в команде,
+спан `consume` и запросы к PostgreSQL продолжают трейс отправителя.
+Метрики и спаны содержат `service.version` из версии сборки или ревизии Git.
+В JSON-логах `trace_id` и `span_id` заполняются из текущего спана, а для
+фоновых записей вне трейса остаются пустыми.
+
 ## Опрос устаревших поездок
 
 PostgreSQL → Сканер → Приоритетная очередь → Воркеры → Push Service
@@ -241,12 +305,12 @@ PostgreSQL → Сканер → Приоритетная очередь → Во
 очереди, а для уже выполняющейся отправки отменяется контекст. Отмены во время
 SQL-выборки также учитываются при последующей постановке её результата.
 
-Каждая задача делает одну HTTP-попытку с таймаутом `PUSH_REQUEST_TIMEOUT`.
-Гейтвей использует собственный `http.Client`, отправляет
-`POST /api/v1/push` с `kind = "REQUEST_POSITION"`, `recipient_id = driver_id`
-и `data.trip_id`. Успешный ответ Push Service имеет код `202`. Ошибки
-транспорта и HTTP-коды возвращаются вызывающему коду, логируются и учитываются
-в метриках, после чего воркер переходит к следующей задаче.
+Каждая задача вызывает `PushService/SendPush` по gRPC с таймаутом
+`PUSH_REQUEST_TIMEOUT`. Гейтвей переиспользует одно соединение и передаёт
+`PUSH_KIND_REQUEST_POSITION`, `recipient_id = driver_id` и `data.trip_id`.
+Воркер логирует ошибки с gRPC-кодом. Метрика `rpc.client.duration` разбита
+по методу и gRPC-коду, включая `UNAVAILABLE`, `DEADLINE_EXCEEDED` и
+`RESOURCE_EXHAUSTED`.
 
 Условием повторного опроса служит возраст координаты в БД. При отсутствии
 ответа устройства обработанная поездка снова может попасть в очередь на
@@ -265,7 +329,7 @@ SQL-выборки также учитываются при последующе
 
 Проверка сканера создаёт спан `positions.scan`. Обработка задачи создаёт
 отдельный корневой спан `positions.process`, связанный со сканированием через
-span link. Исходящий HTTP-запрос в Push Service инструментирован `otelhttp`.
+span link. Исходящий gRPC-вызов Push Service создаёт клиентский спан.
 
 Для наблюдения в Grafana используются панели `Queue size`, `Active workers`,
 `Position request rate by result`, `Stale check rate by result`,
