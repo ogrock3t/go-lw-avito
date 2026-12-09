@@ -71,6 +71,7 @@ func selectTripBuilder() sq.SelectBuilder {
 			"status",
 			"started_at",
 			"finished_at",
+			"last_position_at",
 			"created_at",
 			"updated_at",
 		).

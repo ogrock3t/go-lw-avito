@@ -11,6 +11,7 @@ func scanTrip(row pgx.Row) (trip.Trip, error) {
 	var t trip.Trip
 	var status string
 	var finishedAt pgtype.Timestamptz
+	var lastPositionAt pgtype.Timestamptz
 
 	err := row.Scan(
 		&t.ID,
@@ -24,6 +25,7 @@ func scanTrip(row pgx.Row) (trip.Trip, error) {
 		&status,
 		&t.StartedAt,
 		&finishedAt,
+		&lastPositionAt,
 		&t.CreatedAt,
 		&t.UpdatedAt,
 	)
@@ -36,6 +38,9 @@ func scanTrip(row pgx.Row) (trip.Trip, error) {
 	if finishedAt.Valid {
 		t.FinishedAt = &finishedAt.Time
 	}
+	if lastPositionAt.Valid {
+		t.LastPositionAt = &lastPositionAt.Time
+	}
 
 	return t, nil
 }
@@ -46,4 +51,22 @@ func statusToNullableString(status *trip.Status) any {
 	}
 
 	return string(*status)
+}
+
+func scanPosition(row pgx.Row) (trip.Position, error) {
+	var position trip.Position
+
+	err := row.Scan(
+		&position.ID,
+		&position.TripId,
+		&position.Latitude,
+		&position.Longitude,
+		&position.RecordedAt,
+		&position.CreatedAt,
+	)
+	if err != nil {
+		return trip.Position{}, err
+	}
+
+	return position, nil
 }

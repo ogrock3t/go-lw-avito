@@ -23,23 +23,28 @@ import (
 
 func TestHandler_GetTrip(t *testing.T) {
 	internalErr := errors.New("private database connection failure")
-	fixture := trip.Trip{
+	baseTrip := trip.Trip{
 		ID: uuid.New(), UserID: uuid.New(), DriverID: uuid.New(), Price: 1500,
 		StartLatitude: 55.7, StartLongitude: 37.6, EndLatitude: 59.9, EndLongitude: 30.3,
 		Status: trip.StatusActive, StartedAt: time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC),
 	}
+	lastPositionAt := baseTrip.StartedAt.Add(time.Minute)
 	tests := []struct {
-		name   string
-		err    error
-		status int
-		code   string
+		name           string
+		err            error
+		status         int
+		code           string
+		lastPositionAt *time.Time
 	}{
-		{name: "success", status: http.StatusOK},
+		{name: "success with a position", status: http.StatusOK, lastPositionAt: &lastPositionAt},
+		{name: "success without a position", status: http.StatusOK},
 		{name: "missing", err: trip.ErrTripNotFound, status: http.StatusNotFound, code: "trip_not_found"},
 		{name: "internal error", err: internalErr, status: http.StatusInternalServerError, code: "internal_error"},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
+			fixture := baseTrip
+			fixture.LastPositionAt = test.lastPositionAt
 			ctrl := gomock.NewController(t)
 			useCase := NewMockuseCase(ctrl)
 			var logs bytes.Buffer
@@ -87,6 +92,7 @@ func TestHandler_GetTrip(t *testing.T) {
 				StartPoint: api.Coordinates{Latitude: fixture.StartLatitude, Longitude: fixture.StartLongitude},
 				EndPoint:   api.Coordinates{Latitude: fixture.EndLatitude, Longitude: fixture.EndLongitude},
 				Price:      fixture.Price, Status: api.Active, StartedAt: fixture.StartedAt,
+				LastPositionAt: test.lastPositionAt,
 			}
 			if response.Header().Get("Content-Type") != "application/json" || !reflect.DeepEqual(got, want) {
 				t.Errorf("JSON response = %+v, want %+v", got, want)
