@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"slices"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -69,13 +70,19 @@ func (h *Handler) sendToDLQ(ctx context.Context, record *kgo.Record, reason stri
 		return "", err
 	}
 
+	const maxDLQErrorBytes = 512
+	errorMessage := cause.Error()
+	if len(errorMessage) > maxDLQErrorBytes {
+		errorMessage = strings.ToValidUTF8(errorMessage[:maxDLQErrorBytes], "")
+	}
+
 	dlq := &kgo.Record{
 		Topic: h.dlqTopic,
 		Key:   record.Key,
 		Value: record.Value,
 		Headers: slices.Concat(record.Headers, []kgo.RecordHeader{
 			{Key: "dlq.reason", Value: []byte(reason)},
-			{Key: "dlq.error", Value: []byte(cause.Error())},
+			{Key: "dlq.error", Value: []byte(errorMessage)},
 			{Key: "dlq.original_topic", Value: []byte(record.Topic)},
 			{Key: "dlq.original_partition", Value: []byte(strconv.FormatInt(int64(record.Partition), 10))},
 			{Key: "dlq.original_offset", Value: []byte(strconv.FormatInt(record.Offset, 10))},

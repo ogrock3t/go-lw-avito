@@ -7,6 +7,7 @@ import (
 	"io"
 	"log/slog"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -68,6 +69,33 @@ func TestHandleSendsOriginalMessageToDLQ(t *testing.T) {
 		if _, err := time.Parse(time.RFC3339Nano, headers["dlq.occurred_at"]); err != nil {
 			t.Errorf("invalid DLQ timestamp: %v", err)
 		}
+		return nil
+	}))
+	if result, err := handler.Handle(t.Context(), record); result != "dlq" || err != nil {
+		t.Errorf("result = %q, err = %v", result, err)
+	}
+}
+
+func TestHandleBoundsDLQErrorHeader(t *testing.T) {
+	record, _, _ := validCommand()
+	wantValue := string(record.Value)
+	wantError := strings.Repeat("x", 511)
+	cause := errors.New(wantError + "é")
+	handler := newHandlerForTest(creatorFunc(func(context.Context, uuid.UUID, model.CreateTripInput) (bool, error) {
+		return false, cause
+	}), publisherFunc(func(_ context.Context, got *kgo.Record) error {
+		if string(got.Value) != wantValue {
+			t.Error("DLQ message does not contain the original value")
+		}
+		for _, header := range got.Headers {
+			if header.Key == "dlq.error" {
+				if string(header.Value) != wantError {
+					t.Errorf("dlq.error has %d bytes, want the first %d bytes ending at a UTF-8 boundary", len(header.Value), len(wantError))
+				}
+				return nil
+			}
+		}
+		t.Error("missing dlq.error header")
 		return nil
 	}))
 	if result, err := handler.Handle(t.Context(), record); result != "dlq" || err != nil {
