@@ -8,6 +8,7 @@ import (
 	"net"
 	nethttp "net/http"
 	"sync"
+	"time"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -331,7 +332,13 @@ func (c *Container) Close(ctx context.Context) error {
 	if c.GRPCServer != nil {
 		grpcDone = make(chan error, 1)
 		go func() {
-			grpcDone <- c.GRPCServer.Shutdown(ctx)
+			grpcTimeout := 5 * time.Second
+			if deadline, ok := ctx.Deadline(); ok {
+				grpcTimeout = min(grpcTimeout, time.Until(deadline)/2)
+			}
+			grpcCtx, cancel := context.WithTimeout(ctx, grpcTimeout)
+			defer cancel()
+			grpcDone <- c.GRPCServer.Shutdown(grpcCtx)
 		}()
 	}
 

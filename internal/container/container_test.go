@@ -26,10 +26,15 @@ import (
 	"go.uber.org/goleak"
 	"go.uber.org/mock/gomock"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials/insecure"
+	healthv1 "google.golang.org/grpc/health/grpc_health_v1"
 	"google.golang.org/grpc/stats"
+	"google.golang.org/grpc/test/bufconn"
 
 	"github.com/ogrock3t/go-lw-avito/internal/gateway/push"
 	pushv1 "github.com/ogrock3t/go-lw-avito/internal/generated/push/v1"
+	transportgrpc "github.com/ogrock3t/go-lw-avito/internal/grpc"
+	tripgrpc "github.com/ogrock3t/go-lw-avito/internal/grpc/trip"
 	"github.com/ogrock3t/go-lw-avito/internal/infra/telemetry"
 	"github.com/ogrock3t/go-lw-avito/internal/model"
 	"github.com/ogrock3t/go-lw-avito/internal/worker/positions"
@@ -232,6 +237,103 @@ func TestContainer_CloseDrainsHTTPThenWorkersBeforeClosingResources(t *testing.T
 		}
 	}
 	waitShutdownEvent(t, resourcesClosed)
+}
+
+func TestContainer_CloseDrainsWorkerWithOpenHealthWatch(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	tracerProvider := sdktrace.NewTracerProvider()
+	meterProvider := sdkmetric.NewMeterProvider()
+	server, err := transportgrpc.NewServer(tripgrpc.NewService(tripgrpc.UseCases{}), logger, tracerProvider, meterProvider, time.Second)
+	if err != nil {
+		t.Fatalf("create gRPC server: %v", err)
+	}
+	listener := bufconn.Listen(1 << 20)
+	serveDone := make(chan error, 1)
+	go func() { serveDone <- server.Serve(listener) }()
+	t.Cleanup(func() {
+		server.Stop()
+		if err := waitShutdownEvent(t, serveDone); err != nil && !errors.Is(err, grpc.ErrServerStopped) {
+			t.Errorf("serve gRPC: %v", err)
+		}
+	})
+	conn, err := grpc.NewClient("passthrough:///bufconn",
+		grpc.WithTransportCredentials(insecure.NewCredentials()),
+		grpc.WithContextDialer(func(ctx context.Context, _ string) (net.Conn, error) {
+			return listener.DialContext(ctx)
+		}),
+	)
+	if err != nil {
+		t.Fatalf("create health client: %v", err)
+	}
+	t.Cleanup(func() { _ = conn.Close() })
+	watchCtx, cancelWatch := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancelWatch()
+	watch, err := healthv1.NewHealthClient(conn).Watch(watchCtx, &healthv1.HealthCheckRequest{})
+	if err != nil {
+		t.Fatalf("open health watch: %v", err)
+	}
+	if response, err := watch.Recv(); err != nil || response.GetStatus() != healthv1.HealthCheckResponse_SERVING {
+		t.Fatalf("initial health = %v, error = %v, want SERVING", response, err)
+	}
+
+	ticks := make(chan time.Time)
+	scannerStopped := make(chan struct{})
+	ticker := NewMockTicker(ctrl)
+	ticker.EXPECT().C().Return((<-chan time.Time)(ticks))
+	ticker.EXPECT().Stop().Do(func() { close(scannerStopped) })
+	staleTrip := model.StaleTrip{TripID: uuid.New(), DriverID: uuid.New(), LastActivityAt: time.Now().Add(-time.Hour)}
+	repo := NewMocktripRepository(ctrl)
+	repo.EXPECT().ListStaleTrip(gomock.Any(), time.Minute).Return([]model.StaleTrip{staleTrip}, nil)
+	pushStarted, pushFinished := make(chan struct{}), make(chan struct{})
+	gateway := NewMockpushGateway(ctrl)
+	gateway.EXPECT().RequestPosition(gomock.Any(), staleTrip.DriverID, staleTrip.TripID).
+		DoAndReturn(func(ctx context.Context, _, _ uuid.UUID) error {
+			close(pushStarted)
+			select {
+			case <-scannerStopped:
+				close(pushFinished)
+				return nil
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		})
+	queue, err := positions.NewQueue(1)
+	if err != nil {
+		t.Fatalf("create queue: %v", err)
+	}
+	metrics, err := positions.NewMetrics(meterProvider, queue)
+	if err != nil {
+		t.Fatalf("create worker metrics: %v", err)
+	}
+	worker, err := positions.NewWorker(queue, 1, 5*time.Second, gateway, logger, repo, ticker, time.Minute, metrics, tracerProvider.Tracer("container.test"))
+	if err != nil {
+		t.Fatalf("create position worker: %v", err)
+	}
+	app := &Container{
+		HTTPServer: &http.Server{}, GRPCServer: server, Logger: logger,
+		telemetry:      &telemetry.Telemetry{TracerProvider: tracerProvider, MeterProvider: meterProvider},
+		positionWorker: worker, cancelHTTP: func() {},
+	}
+	if err := app.Start(t.Context()); err != nil {
+		t.Fatalf("start application: %v", err)
+	}
+	sendTick(t, ticks)
+	waitShutdownEvent(t, pushStarted)
+
+	shutdownCtx, cancelShutdown := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancelShutdown()
+	if err := app.Close(shutdownCtx); !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("close error = %v, want gRPC deadline exceeded", err)
+	}
+	if err := shutdownCtx.Err(); err != nil {
+		t.Errorf("open health watch exhausted the application shutdown budget: %v", err)
+	}
+	select {
+	case <-pushFinished:
+	default:
+		t.Error("application closed before the active push finished")
+	}
 }
 
 func TestContainer_CloseDeadlineCancelsHTTPWithoutWaitingForPush(t *testing.T) {
