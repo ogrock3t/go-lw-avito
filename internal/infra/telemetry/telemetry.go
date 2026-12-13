@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/url"
+	"runtime/debug"
 	"strings"
 
 	"go.opentelemetry.io/otel"
@@ -99,9 +100,26 @@ func newResource(cfg config.TelemetryConfig) (*resource.Resource, error) {
 		return nil, err
 	}
 
+	attributes = append([]attribute.KeyValue{semconv.ServiceVersion(buildVersion())}, attributes...)
 	attributes = append(attributes, semconv.ServiceName(cfg.ServiceName))
 
 	return resource.Merge(resource.Default(), resource.NewWithAttributes(semconv.SchemaURL, attributes...))
+}
+
+func buildVersion() string {
+	info, ok := debug.ReadBuildInfo()
+	if !ok {
+		return "unknown"
+	}
+	if info.Main.Version != "" && info.Main.Version != "(devel)" {
+		return info.Main.Version
+	}
+	for _, setting := range info.Settings {
+		if setting.Key == "vcs.revision" && setting.Value != "" {
+			return setting.Value
+		}
+	}
+	return "devel"
 }
 
 func parseResourceAttributes(raw string) ([]attribute.KeyValue, error) {

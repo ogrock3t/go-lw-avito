@@ -5,12 +5,15 @@ package create
 import (
 	"context"
 
+	"github.com/google/uuid"
+
 	"github.com/ogrock3t/go-lw-avito/internal/domain/trip"
 )
 
 type tripRepository interface {
 	Create(ctx context.Context, trip trip.Trip) error
 	CreateStatusHistory(ctx context.Context, history trip.StatusHistory) error
+	TryMarkCommandProcessed(ctx context.Context, commandID, tripID uuid.UUID) (bool, error)
 }
 
 type txManager interface {

@@ -25,11 +25,19 @@ func newLogger(serviceName, levelName string) (*slog.Logger, error) {
 		return nil, fmt.Errorf("invalid log level: %s", levelName)
 	}
 
+	return newJSONLogger(serviceName, level), nil
+}
+
+func NewBootstrapLogger() *slog.Logger {
+	return newJSONLogger("trip-service", slog.LevelError)
+}
+
+func newJSONLogger(serviceName string, level slog.Level) *slog.Logger {
 	handler := slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{
 		Level: level,
 	})
 
-	return slog.New(&traceHandler{Handler: handler}).With(slog.String("service", serviceName)), nil
+	return slog.New(&traceHandler{Handler: handler}).With(slog.String("service", serviceName))
 }
 
 type traceHandler struct {
@@ -38,8 +46,10 @@ type traceHandler struct {
 
 func (h *traceHandler) Handle(ctx context.Context, record slog.Record) error {
 	spanContext := trace.SpanContextFromContext(ctx)
-	if !spanContext.IsValid() {
-		return h.Handler.Handle(ctx, record)
+	var traceID, spanID string
+	if spanContext.IsValid() {
+		traceID = spanContext.TraceID().String()
+		spanID = spanContext.SpanID().String()
 	}
 
 	enriched := slog.NewRecord(record.Time, record.Level, record.Message, record.PC)
@@ -50,8 +60,8 @@ func (h *traceHandler) Handle(ctx context.Context, record slog.Record) error {
 		return true
 	})
 	enriched.AddAttrs(
-		slog.String("trace_id", spanContext.TraceID().String()),
-		slog.String("span_id", spanContext.SpanID().String()),
+		slog.String("trace_id", traceID),
+		slog.String("span_id", spanID),
 	)
 	return h.Handler.Handle(ctx, enriched)
 }

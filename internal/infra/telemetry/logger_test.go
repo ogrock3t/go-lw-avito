@@ -47,7 +47,7 @@ func TestTraceHandler(t *testing.T) {
 	logger := slog.New(&traceHandler{Handler: slog.NewJSONHandler(&logs, nil)}).With("service", "trip-service")
 	logger.InfoContext(ctx, "business event", "trip_id", "123", "trace_id", "stale", "span_id", "stale")
 	logger.WithGroup("operation").With("name", "save").InfoContext(ctx, "grouped event")
-	logger.InfoContext(context.Background(), "background event")
+	logger.InfoContext(context.Background(), "background event", "trace_id", "stale", "span_id", "stale")
 
 	decoder := json.NewDecoder(&logs)
 	for index := range 3 {
@@ -69,8 +69,8 @@ func TestTraceHandler(t *testing.T) {
 		if index < 2 && (fields["trace_id"] != traceID.String() || fields["span_id"] != spanID.String()) {
 			t.Errorf("incorrect correlation: %v", record)
 		}
-		if index == 2 && (fields["trace_id"] != nil || fields["span_id"] != nil) {
-			t.Errorf("span IDs leaked into background record: %v", record)
+		if index == 2 && (fields["trace_id"] != "" || fields["span_id"] != "") {
+			t.Errorf("background record must have empty trace and span IDs: %v", record)
 		}
 	}
 }

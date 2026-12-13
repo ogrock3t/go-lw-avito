@@ -28,6 +28,16 @@ func NewUseCase(repo tripRepository, txManager txManager, logger *slog.Logger, m
 }
 
 func (uc *UseCase) CreateTrip(ctx context.Context, input model.CreateTripInput) (trip.Trip, error) {
+	created, _, err := uc.createTrip(ctx, input, nil)
+	return created, err
+}
+
+func (uc *UseCase) CreateTripFromCommand(ctx context.Context, commandID uuid.UUID, input model.CreateTripInput) (duplicate bool, err error) {
+	_, duplicate, err = uc.createTrip(ctx, input, &commandID)
+	return duplicate, err
+}
+
+func (uc *UseCase) createTrip(ctx context.Context, input model.CreateTripInput, commandID *uuid.UUID) (trip.Trip, bool, error) {
 	now := time.Now().UTC().Truncate(time.Microsecond)
 
 	t := trip.Trip{
@@ -47,7 +57,20 @@ func (uc *UseCase) CreateTrip(ctx context.Context, input model.CreateTripInput) 
 		StartedAt: now,
 	}
 
+	var duplicate bool
 	err := uc.txManager.Do(ctx, func(ctx context.Context) error {
+		if commandID != nil {
+			inserted, err := uc.repo.TryMarkCommandProcessed(ctx, *commandID, t.ID)
+			if err != nil {
+				return err
+			}
+
+			if !inserted {
+				duplicate = true
+				return nil
+			}
+		}
+
 		if err := uc.repo.Create(ctx, t); err != nil {
 			return err
 		}
@@ -60,10 +83,14 @@ func (uc *UseCase) CreateTrip(ctx context.Context, input model.CreateTripInput) 
 		})
 	})
 	if err != nil {
-		return trip.Trip{}, err
+		return trip.Trip{}, false, err
+	}
+
+	if duplicate {
+		return trip.Trip{}, true, nil
 	}
 
 	uc.metrics.TripCreated(ctx)
 	uc.logger.InfoContext(ctx, "trip created", slog.String("trip_id", t.ID.String()))
-	return t, nil
+	return t, false, nil
 }

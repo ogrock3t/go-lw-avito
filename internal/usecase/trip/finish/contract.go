@@ -23,3 +23,7 @@ type txManager interface {
 type tripMetrics interface {
 	TripCompleted(ctx context.Context)
 }
+
+type tripCompletedPublisher interface {
+	PublishTripCompleted(ctx context.Context, finished trip.Trip)
+}

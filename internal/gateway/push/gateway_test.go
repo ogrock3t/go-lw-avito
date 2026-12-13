@@ -2,170 +2,147 @@ package push_test
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
-	"net/http"
-	"net/http/httptest"
-	"strconv"
+	"net"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
+	"go.opentelemetry.io/otel/attribute"
+	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
+	"go.opentelemetry.io/otel/sdk/metric/metricdata"
+	tracenoop "go.opentelemetry.io/otel/trace/noop"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
 	"github.com/ogrock3t/go-lw-avito/internal/gateway/push"
+	pushv1 "github.com/ogrock3t/go-lw-avito/internal/generated/push/v1"
 )
 
+type pushServer struct {
+	pushv1.UnimplementedPushServiceServer
+	send func(context.Context, *pushv1.SendPushRequest) (*pushv1.SendPushResponse, error)
+}
+
+func (s pushServer) SendPush(ctx context.Context, req *pushv1.SendPushRequest) (*pushv1.SendPushResponse, error) {
+	return s.send(ctx, req)
+}
+
 func TestGateway_RequestPosition(t *testing.T) {
-	driverID := uuid.New()
-	tripID := uuid.New()
-
-	server := httptest.NewServer(http.HandlerFunc(
-		func(w http.ResponseWriter, r *http.Request) {
-			if r.Method != http.MethodPost {
-				t.Errorf("method = %s, want POST", r.Method)
-			}
-			if r.URL.Path != "/api/v1/push" {
-				t.Errorf("path = %s, want /api/v1/push", r.URL.Path)
-			}
-			if contentType := r.Header.Get("Content-Type"); contentType != "application/json" {
-				t.Errorf("Content-Type = %s, want application/json", contentType)
-			}
-
-			var body struct {
-				RequestID   string            `json:"request_id"`
-				RecipientID uuid.UUID         `json:"recipient_id"`
-				Kind        string            `json:"kind"`
-				Data        map[string]string `json:"data"`
-			}
-
-			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-				t.Errorf("decode request: %v", err)
-				w.WriteHeader(http.StatusBadRequest)
-				return
-			}
-
-			if _, err := uuid.Parse(body.RequestID); err != nil {
-				t.Errorf("request_id = %q, want UUID", body.RequestID)
-			}
-			if body.RecipientID != driverID {
-				t.Errorf("recipient_id = %s, want %s", body.RecipientID, driverID)
-			}
-			if body.Kind != "REQUEST_POSITION" {
-				t.Errorf("kind = %s, want REQUEST_POSITION", body.Kind)
-			}
-			if body.Data["trip_id"] != tripID.String() {
-				t.Errorf("trip_id = %s, want %s", body.Data["trip_id"], tripID)
-			}
-
-			w.Header().Set("Content-Type", "application/json")
-			w.WriteHeader(http.StatusAccepted)
-			_, _ = w.Write([]byte(
-				`{"message_id":"message-1","accepted_at":"2026-11-20T10:00:00Z"}`,
-			))
-		},
-	))
-	defer server.Close()
-
-	gateway, err := push.NewGateway(server.URL, time.Second)
-	if err != nil {
-		t.Fatalf("create gateway: %v", err)
+	driverID, tripID := uuid.New(), uuid.New()
+	requests := make(chan *pushv1.SendPushRequest, 1)
+	addr := startPushServer(t, pushServer{send: func(_ context.Context, req *pushv1.SendPushRequest) (*pushv1.SendPushResponse, error) {
+		requests <- req
+		return &pushv1.SendPushResponse{}, nil
+	}})
+	gateway, _ := newGateway(t, addr, time.Second)
+	if err := gateway.RequestPosition(t.Context(), driverID, tripID); err != nil {
+		t.Fatalf("request position: %v", err)
 	}
-	defer gateway.CloseIdleConnections()
 
-	if err := gateway.RequestPosition(context.Background(), driverID, tripID); err != nil {
-		t.Fatalf("RequestPosition() error: %v", err)
+	req := <-requests
+	if _, err := uuid.Parse(req.GetRequestId()); err != nil {
+		t.Errorf("request ID is not a UUID: %v", err)
+	}
+	if req.GetRecipientId() != driverID.String() || req.GetData()["trip_id"] != tripID.String() ||
+		req.GetKind() != pushv1.PushKind_PUSH_KIND_REQUEST_POSITION {
+		t.Errorf("unexpected push request: %v", req)
 	}
 }
 
-func TestGateway_RequestPosition_HTTPError(t *testing.T) {
-	statuses := []int{
-		http.StatusBadRequest,
-		http.StatusTooManyRequests,
-		http.StatusServiceUnavailable,
-		http.StatusOK,
-		http.StatusTemporaryRedirect,
-	}
-
-	for _, status := range statuses {
-		t.Run(strconv.Itoa(status), func(t *testing.T) {
-			server := httptest.NewServer(http.HandlerFunc(
-				func(w http.ResponseWriter, _ *http.Request) {
-					w.Header().Set("Location", "/redirect-target")
-					w.WriteHeader(status)
-				},
-			))
-			defer server.Close()
-
-			gateway, err := push.NewGateway(server.URL, time.Second)
-			if err != nil {
-				t.Fatalf("create gateway: %v", err)
+func TestGateway_ReportsRPCStatuses(t *testing.T) {
+	for _, code := range []codes.Code{codes.Unavailable, codes.DeadlineExceeded, codes.ResourceExhausted} {
+		t.Run(code.String(), func(t *testing.T) {
+			addr := startPushServer(t, pushServer{send: func(context.Context, *pushv1.SendPushRequest) (*pushv1.SendPushResponse, error) {
+				return nil, status.Error(code, "test push failure")
+			}})
+			gateway, reader := newGateway(t, addr, time.Second)
+			err := gateway.RequestPosition(t.Context(), uuid.New(), uuid.New())
+			if status.Code(err) != code {
+				t.Fatalf("status = %v, want %v", err, code)
 			}
-			defer gateway.CloseIdleConnections()
-
-			err = gateway.RequestPosition(
-				context.Background(),
-				uuid.New(),
-				uuid.New(),
-			)
-
-			var httpErr *push.HTTPError
-			if !errors.As(err, &httpErr) {
-				t.Fatalf("error = %v, want HTTPError", err)
+			if code == codes.DeadlineExceeded && !errors.Is(err, context.DeadlineExceeded) {
+				t.Errorf("worker deadline classification lost: %v", err)
 			}
-			if httpErr.StatusCode != status {
-				t.Errorf("status = %d, want %d", httpErr.StatusCode, status)
+
+			var data metricdata.ResourceMetrics
+			if err := reader.Collect(t.Context(), &data); err != nil {
+				t.Fatal(err)
 			}
+			for _, scope := range data.ScopeMetrics {
+				for _, item := range scope.Metrics {
+					if item.Name != "rpc.client.duration" {
+						continue
+					}
+					points := item.Data.(metricdata.Histogram[float64]).DataPoints
+					if len(points) != 1 || points[0].Count != 1 {
+						t.Fatalf("unexpected duration points: %v", points)
+					}
+					want := code.String()
+					got, _ := points[0].Attributes.Value(attribute.Key("rpc.grpc.status_code"))
+					if got.AsString() != want {
+						t.Errorf("metric status = %q, want %q", got.AsString(), want)
+					}
+					return
+				}
+			}
+			t.Fatal("RPC duration metric is missing")
 		})
 	}
 }
 
-func TestGateway_RequestPosition_Timeout(t *testing.T) {
-	release := make(chan struct{})
-
-	server := httptest.NewServer(http.HandlerFunc(
-		func(_ http.ResponseWriter, _ *http.Request) {
-			<-release
-		},
-	))
-	defer server.Close()
-	defer close(release)
-
-	gateway, err := push.NewGateway(server.URL, 100*time.Millisecond)
-	if err != nil {
-		t.Fatalf("create gateway: %v", err)
+func TestGateway_RequestPositionHonorsTimeoutAndCancellation(t *testing.T) {
+	addr := startPushServer(t, pushServer{send: func(ctx context.Context, _ *pushv1.SendPushRequest) (*pushv1.SendPushResponse, error) {
+		<-ctx.Done()
+		return nil, status.FromContextError(ctx.Err()).Err()
+	}})
+	gateway, _ := newGateway(t, addr, 100*time.Millisecond)
+	if err := gateway.RequestPosition(t.Context(), uuid.New(), uuid.New()); !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("request error = %v, want deadline exceeded", err)
 	}
-	defer gateway.CloseIdleConnections()
 
-	err = gateway.RequestPosition(
-		context.Background(),
-		uuid.New(),
-		uuid.New(),
-	)
-
-	if !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatalf("error = %v, want context.DeadlineExceeded", err)
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if err := gateway.RequestPosition(ctx, uuid.New(), uuid.New()); !errors.Is(err, context.Canceled) {
+		t.Errorf("request error = %v, want cancellation", err)
 	}
 }
 
-func TestGateway_RequestPosition_CanceledContext(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(
-		func(w http.ResponseWriter, _ *http.Request) {
-			w.WriteHeader(http.StatusAccepted)
-		},
-	))
-	defer server.Close()
-
-	gateway, err := push.NewGateway(server.URL, time.Second)
+func startPushServer(t *testing.T, service pushServer) string {
+	t.Helper()
+	listener, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
 	if err != nil {
-		t.Fatalf("create gateway: %v", err)
+		t.Fatal(err)
 	}
-	defer gateway.CloseIdleConnections()
+	server := grpc.NewServer()
+	pushv1.RegisterPushServiceServer(server, service)
+	t.Cleanup(server.Stop)
+	go func() {
+		if err := server.Serve(listener); err != nil && !errors.Is(err, grpc.ErrServerStopped) {
+			t.Errorf("serve push gRPC: %v", err)
+		}
+	}()
+	return listener.Addr().String()
+}
 
-	ctx, cancel := context.WithCancel(context.Background())
-	cancel()
-
-	err = gateway.RequestPosition(ctx, uuid.New(), uuid.New())
-	if !errors.Is(err, context.Canceled) {
-		t.Fatalf("error = %v, want context.Canceled", err)
+func newGateway(t *testing.T, addr string, timeout time.Duration) (*push.Gateway, *sdkmetric.ManualReader) {
+	t.Helper()
+	reader := sdkmetric.NewManualReader()
+	provider := sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))
+	t.Cleanup(func() {
+		if err := provider.Shutdown(context.Background()); err != nil {
+			t.Error(err)
+		}
+	})
+	gateway, err := push.NewGateway(addr, timeout, tracenoop.NewTracerProvider(), provider)
+	if err != nil {
+		t.Fatal(err)
 	}
+	t.Cleanup(func() {
+		if err := gateway.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	return gateway, reader
 }

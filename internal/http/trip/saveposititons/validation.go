@@ -3,6 +3,8 @@ package saveposititons
 import (
 	"errors"
 	"time"
+
+	"github.com/ogrock3t/go-lw-avito/internal/model"
 )
 
 func validateSavePositionRequest(body savePositionRequest, now time.Time) error {
@@ -14,7 +16,7 @@ func validateSavePositionRequest(body savePositionRequest, now time.Time) error 
 	if latitude == nil {
 		return errors.New("coordinates.latitude is required")
 	}
-	if *latitude < -90 || *latitude > 90 {
+	if !model.ValidLatitude(*latitude) {
 		return errors.New("coordinates.latitude must be between -90 and 90")
 	}
 
@@ -22,14 +24,14 @@ func validateSavePositionRequest(body savePositionRequest, now time.Time) error 
 	if longitude == nil {
 		return errors.New("coordinates.longitude is required")
 	}
-	if *longitude < -180 || *longitude > 180 {
+	if !model.ValidLongitude(*longitude) {
 		return errors.New("coordinates.longitude must be between -180 and 180")
 	}
 
 	if body.RecordedAt == nil {
 		return errors.New("recorded_at is required")
 	}
-	if body.RecordedAt.After(now.Add(time.Minute)) {
+	if !model.ValidRecordedAt(*body.RecordedAt, now) {
 		return errors.New("recorded_at must be at most one minute in the future")
 	}
 
