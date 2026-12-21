@@ -2,20 +2,25 @@ package kafka
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"errors"
 	"log/slog"
-	"net"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/twmb/franz-go/pkg/kgo"
 	"go.opentelemetry.io/otel/attribute"
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
 	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 	tracenoop "go.opentelemetry.io/otel/trace/noop"
+	"go.uber.org/mock/gomock"
 
-	"github.com/ogrock3t/go-lw-avito/internal/config"
 	"github.com/ogrock3t/go-lw-avito/internal/domain/trip"
+	"github.com/ogrock3t/go-lw-avito/internal/model"
+	"github.com/ogrock3t/go-lw-avito/internal/retry"
 )
 
 const expectedTripCompletedType = "trip.completed"
@@ -29,11 +34,12 @@ func TestTripCompletedRecord(t *testing.T) {
 		ID: uuid.New(), UserID: uuid.New(), DriverID: uuid.New(), Price: 1450,
 		StartedAt: startedAt, FinishedAt: &finishedAt, Status: trip.StatusCompleted,
 	}
-	eventID := uuid.New()
-	record, err := tripCompletedRecord("trip.events.v1", finished, eventID, occurredAt)
+	event, err := model.NewTripCompletedEvent(finished, occurredAt)
 	if err != nil {
 		t.Fatal(err)
 	}
+	eventID := event.ID
+	record := eventRecord("trip.events.v1", event)
 	if record.Topic != "trip.events.v1" || string(record.Key) != finished.ID.String() {
 		t.Errorf("unexpected topic or key: %s %s", record.Topic, record.Key)
 	}
@@ -76,52 +82,75 @@ func TestTripCompletedRecord(t *testing.T) {
 }
 
 func TestProducerReportsBrokerTimeout(t *testing.T) {
-	listener, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = listener.Close() })
-
-	var logs bytes.Buffer
-	reader := sdkmetric.NewManualReader()
-	meterProvider := sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))
-	producer, err := NewProducer(config.BrokerConfig{
-		Brokers: []string{listener.Addr().String()}, EventsTopic: "trip.events.v1", PublishTimeout: 100 * time.Millisecond,
-	}, slog.New(slog.NewJSONHandler(&logs, nil)), tracenoop.NewTracerProvider(), meterProvider)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(producer.Close)
-
-	finishedAt := time.Now().UTC()
-	producer.PublishTripCompleted(t.Context(), trip.Trip{
-		ID: uuid.New(), StartedAt: finishedAt.Add(-time.Hour), FinishedAt: &finishedAt, Status: trip.StatusCompleted,
-	})
-	if !bytes.Contains(logs.Bytes(), []byte(`"level":"ERROR"`)) ||
-		!bytes.Contains(logs.Bytes(), []byte(`"msg":"publish trip completed"`)) {
-		t.Errorf("missing publish error log: %s", &logs)
-	}
-
-	var data metricdata.ResourceMetrics
-	if err := reader.Collect(t.Context(), &data); err != nil {
-		t.Fatal(err)
-	}
-	for _, scope := range data.ScopeMetrics {
-		for _, item := range scope.Metrics {
-			if item.Name != "tripgo.events.published" {
-				continue
+	synctest.Test(t, func(t *testing.T) {
+		var logs bytes.Buffer
+		reader := sdkmetric.NewManualReader()
+		meterProvider := sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))
+		defer func() {
+			if err := meterProvider.Shutdown(t.Context()); err != nil {
+				t.Error(err)
 			}
-			points := item.Data.(metricdata.Sum[int64]).DataPoints
-			if len(points) != 1 || points[0].Value != 1 {
-				t.Fatalf("unexpected publish counter points: %v", points)
-			}
-			result, _ := points[0].Attributes.Value(attribute.Key("result"))
-			eventType, _ := points[0].Attributes.Value(attribute.Key("event_type"))
-			if result.AsString() != "error" || eventType.AsString() != expectedTripCompletedType {
-				t.Errorf("unexpected publish counter attributes: %v", points[0].Attributes)
-			}
-			return
+		}()
+		meter := meterProvider.Meter(instrumentationScope)
+		published, err := meter.Int64Counter("tripgo.events.published")
+		if err != nil {
+			t.Fatal(err)
 		}
-	}
-	t.Error("publish counter is missing")
+		duration, err := meter.Float64Histogram("messaging.publish.duration")
+		if err != nil {
+			t.Fatal(err)
+		}
+		client := NewMockrecordProducer(gomock.NewController(t))
+		client.EXPECT().Produce(gomock.Any(), gomock.Any(), gomock.Any()).Do(func(ctx context.Context, r *kgo.Record, done func(*kgo.Record, error)) {
+			go func() { <-ctx.Done(); done(r, ctx.Err()) }()
+		})
+		producer := Producer{
+			client:    client,
+			topic:     "trip.events.v1",
+			timeout:   100 * time.Millisecond,
+			policy:    retry.Policy{MaxAttempts: 3},
+			logger:    slog.New(slog.NewJSONHandler(&logs, nil)),
+			tracer:    tracenoop.NewTracerProvider().Tracer("test"),
+			published: published,
+			duration:  duration,
+		}
+		finishedAt := time.Now().UTC()
+		event, err := model.NewTripCompletedEvent(trip.Trip{
+			ID: uuid.New(), StartedAt: finishedAt.Add(-time.Hour), FinishedAt: &finishedAt, Status: trip.StatusCompleted,
+		}, finishedAt)
+		if err != nil {
+			t.Fatal(err)
+		}
+		start := time.Now()
+		if err := producer.PublishEvent(t.Context(), event); !errors.Is(err, context.DeadlineExceeded) || time.Since(start) != producer.timeout {
+			t.Fatalf("elapsed=%v err=%v", time.Since(start), err)
+		}
+		if !bytes.Contains(logs.Bytes(), []byte(`"level":"ERROR"`)) ||
+			!bytes.Contains(logs.Bytes(), []byte(`"msg":"publish trip completed"`)) {
+			t.Errorf("missing publish error log: %s", &logs)
+		}
+
+		var data metricdata.ResourceMetrics
+		if err := reader.Collect(t.Context(), &data); err != nil {
+			t.Fatal(err)
+		}
+		for _, scope := range data.ScopeMetrics {
+			for _, item := range scope.Metrics {
+				if item.Name != "tripgo.events.published" {
+					continue
+				}
+				points := item.Data.(metricdata.Sum[int64]).DataPoints
+				if len(points) != 1 || points[0].Value != 1 {
+					t.Fatalf("unexpected publish counter points: %v", points)
+				}
+				result, _ := points[0].Attributes.Value(attribute.Key("result"))
+				eventType, _ := points[0].Attributes.Value(attribute.Key("event_type"))
+				if result.AsString() != "error" || eventType.AsString() != expectedTripCompletedType {
+					t.Errorf("unexpected publish counter attributes: %v", points[0].Attributes)
+				}
+				return
+			}
+		}
+		t.Error("publish counter is missing")
+	})
 }

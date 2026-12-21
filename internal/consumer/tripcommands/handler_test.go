@@ -19,6 +19,7 @@ import (
 )
 
 const (
+	expectedDLQResult = "dlq"
 	testCommandsTopic = "trip.commands.v1"
 	testDLQTopic      = "trip.commands.v1.dlq"
 )
@@ -71,7 +72,7 @@ func TestHandleSendsOriginalMessageToDLQ(t *testing.T) {
 		}
 		return nil
 	}))
-	if result, err := handler.Handle(t.Context(), record); result != "dlq" || err != nil {
+	if result, err := handler.Handle(t.Context(), record); result != expectedDLQResult || err != nil {
 		t.Errorf("result = %q, err = %v", result, err)
 	}
 }
@@ -98,7 +99,7 @@ func TestHandleBoundsDLQErrorHeader(t *testing.T) {
 		t.Error("missing dlq.error header")
 		return nil
 	}))
-	if result, err := handler.Handle(t.Context(), record); result != "dlq" || err != nil {
+	if result, err := handler.Handle(t.Context(), record); result != expectedDLQResult || err != nil {
 		t.Errorf("result = %q, err = %v", result, err)
 	}
 }
@@ -129,7 +130,7 @@ func TestHandleRejectsWrongPartitionKey(t *testing.T) {
 		}
 		return nil
 	}))
-	if result, err := handler.Handle(t.Context(), record); result != "dlq" || err != nil {
+	if result, err := handler.Handle(t.Context(), record); result != expectedDLQResult || err != nil {
 		t.Errorf("result = %q, err = %v", result, err)
 	}
 }
