@@ -75,16 +75,16 @@ func TestUseCase_FinishTrip_ActiveTripSuccess(t *testing.T) {
 			t.Error("completed counter incremented before commit")
 		}
 	})
-	publisher := NewMocktripCompletedPublisher(ctrl)
-	publisher.EXPECT().PublishTripCompleted(gomock.Any(), gomock.Any()).Do(func(_ context.Context, got trip.Trip) {
-		if !committed {
-			t.Error("published event before commit")
+	outbox := NewMockeventOutbox(ctrl)
+	outbox.EXPECT().EnqueueTripCompleted(gomock.Any(), gomock.Any()).Do(func(_ context.Context, got trip.Trip) {
+		if committed {
+			t.Error("enqueued event after commit")
 		}
 		if !reflect.DeepEqual(got, updatedTrip) {
-			t.Errorf("published trip = %+v, want %+v", got, updatedTrip)
+			t.Errorf("enqueued trip = %+v, want %+v", got, updatedTrip)
 		}
 	})
-	useCase := finish.NewUseCase(repo, txManager, slog.New(slog.NewJSONHandler(&logs, nil)), metrics, publisher)
+	useCase := finish.NewUseCase(repo, txManager, slog.New(slog.NewJSONHandler(&logs, nil)), metrics, outbox)
 
 	finished, err := useCase.FinishTrip(context.Background(), tripID)
 	if err != nil {
@@ -136,6 +136,8 @@ func TestUseCase_FinishTrip_CommitFailureDoesNotLogSuccess(t *testing.T) {
 	repo := NewMocktripRepository(ctrl)
 	txManager := NewMocktxManager(ctrl)
 	var logs bytes.Buffer
+	outbox := NewMockeventOutbox(ctrl)
+	outbox.EXPECT().EnqueueTripCompleted(gomock.Any(), gomock.Any()).Return(nil)
 	commitErr := errors.New("commit failed")
 	tripID := uuid.New()
 	repo.EXPECT().GetByIDForUpdate(gomock.Any(), tripID).Return(trip.Trip{ID: tripID, Status: trip.StatusActive}, nil)
@@ -153,7 +155,7 @@ func TestUseCase_FinishTrip_CommitFailureDoesNotLogSuccess(t *testing.T) {
 		},
 	)
 	uc := finish.NewUseCase(repo, txManager, slog.New(slog.NewJSONHandler(&logs, nil)),
-		NewMocktripMetrics(ctrl), NewMocktripCompletedPublisher(ctrl))
+		NewMocktripMetrics(ctrl), outbox)
 	_, err := uc.FinishTrip(context.Background(), tripID)
 	if !errors.Is(err, commitErr) || logs.Len() != 0 {
 		t.Errorf("error = %v, logs = %s; want commit error without success event", err, logs.String())
@@ -191,7 +193,7 @@ func TestUseCase_FinishTrip_CompletedTrip(t *testing.T) {
 
 	var logs bytes.Buffer
 	useCase := finish.NewUseCase(repo, txManager, slog.New(slog.NewJSONHandler(&logs, nil)),
-		NewMocktripMetrics(ctrl), NewMocktripCompletedPublisher(ctrl))
+		NewMocktripMetrics(ctrl), NewMockeventOutbox(ctrl))
 
 	finished, err := useCase.FinishTrip(context.Background(), tripID)
 	if !errors.Is(err, trip.ErrTripCompleted) {
@@ -222,7 +224,7 @@ func TestUseCase_FinishTrip_HistoryFailureDoesNotIncrementCounter(t *testing.T) 
 	)
 	var logs bytes.Buffer
 	uc := finish.NewUseCase(repo, txManager, slog.New(slog.NewJSONHandler(&logs, nil)),
-		NewMocktripMetrics(ctrl), NewMocktripCompletedPublisher(ctrl))
+		NewMocktripMetrics(ctrl), NewMockeventOutbox(ctrl))
 	_, err := uc.FinishTrip(context.Background(), tripID)
 	if !errors.Is(err, repositoryErr) {
 		t.Errorf("error = %v, want history insert error", err)

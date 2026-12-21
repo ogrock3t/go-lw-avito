@@ -15,7 +15,7 @@ type UseCase struct {
 	txManager txManager
 	logger    *slog.Logger
 	metrics   tripMetrics
-	publisher tripCompletedPublisher
+	outbox    eventOutbox
 }
 
 func NewUseCase(
@@ -23,14 +23,14 @@ func NewUseCase(
 	txManager txManager,
 	logger *slog.Logger,
 	metrics tripMetrics,
-	publisher tripCompletedPublisher,
+	outbox eventOutbox,
 ) *UseCase {
 	return &UseCase{
 		repo:      repo,
 		txManager: txManager,
 		logger:    logger,
 		metrics:   metrics,
-		publisher: publisher,
+		outbox:    outbox,
 	}
 }
 
@@ -65,6 +65,9 @@ func (uc *UseCase) FinishTrip(ctx context.Context, id uuid.UUID) (trip.Trip, err
 			return err
 		}
 
+		if err := uc.outbox.EnqueueTripCompleted(ctx, t); err != nil {
+			return err
+		}
 		finished = t
 
 		return nil
@@ -75,7 +78,6 @@ func (uc *UseCase) FinishTrip(ctx context.Context, id uuid.UUID) (trip.Trip, err
 
 	uc.metrics.TripCompleted(ctx)
 	uc.logger.InfoContext(ctx, "trip completed", slog.String("trip_id", finished.ID.String()))
-	uc.publisher.PublishTripCompleted(ctx, finished)
 
 	return finished, nil
 }

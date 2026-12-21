@@ -7,6 +7,8 @@ import (
 
 	"github.com/go-playground/validator/v10"
 	"github.com/ilyakaznacheev/cleanenv"
+
+	"github.com/ogrock3t/go-lw-avito/internal/retry"
 )
 
 type OTLPProtocol string
@@ -25,7 +27,9 @@ type Config struct {
 	Telemetry TelemetryConfig
 	Positions PositionsConfig
 	Push      PushConfig
+	Retry     retry.Policy
 	Broker    BrokerConfig
+	Outbox    OutboxConfig
 }
 
 type HTTPConfig struct {
@@ -65,8 +69,15 @@ type PositionsConfig struct {
 }
 
 type PushConfig struct {
+	RateLimitRPS   int           `env:"PUSH_RATE_LIMIT_RPS" env-default:"20" validate:"gt=0"`
+	RateLimitBurst int           `env:"PUSH_RATE_LIMIT_BURST" env-default:"40" validate:"gt=0"`
 	GRPCAddr       string        `env:"PUSH_GRPC_ADDR" env-required:"true" validate:"required"`
 	RequestTimeout time.Duration `env:"PUSH_REQUEST_TIMEOUT" env-default:"1s" validate:"gt=0"`
+}
+
+type OutboxConfig struct {
+	PollInterval time.Duration `env:"OUTBOX_POLL_INTERVAL" env-default:"1s" validate:"gt=0"`
+	BatchSize    int           `env:"OUTBOX_BATCH_SIZE" env-default:"100" validate:"gt=0"`
 }
 
 type BrokerConfig struct {

@@ -53,14 +53,21 @@ func run() (runErr error) {
 		)
 		defer cancel()
 
-		if err := app.Close(shutdownCtx); err != nil {
-			runErr = errors.Join(
-				runErr,
-				fmt.Errorf("shutdown application: %w", err),
-			)
+		done := make(chan error, 1)
+		go func() {
+			err := app.Close(shutdownCtx)
+			servers.Wait()
+			done <- err
+		}()
+		select {
+		case err := <-done:
+			if err != nil {
+				runErr = errors.Join(runErr, fmt.Errorf("shutdown application: %w", err))
+			}
+		case <-shutdownCtx.Done():
+			runErr = errors.Join(runErr, fmt.Errorf("forced shutdown after %s: %w", cfg.ShutdownTimeout, shutdownCtx.Err()))
+			return
 		}
-
-		servers.Wait()
 		logger.Info("service stopped")
 	}()
 

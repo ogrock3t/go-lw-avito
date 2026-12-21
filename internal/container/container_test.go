@@ -13,6 +13,7 @@ import (
 	"net/http/httptest"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/google/uuid"
@@ -31,12 +32,14 @@ import (
 	"google.golang.org/grpc/stats"
 	"google.golang.org/grpc/test/bufconn"
 
+	"github.com/ogrock3t/go-lw-avito/internal/config"
 	"github.com/ogrock3t/go-lw-avito/internal/gateway/push"
 	pushv1 "github.com/ogrock3t/go-lw-avito/internal/generated/push/v1"
 	transportgrpc "github.com/ogrock3t/go-lw-avito/internal/grpc"
 	tripgrpc "github.com/ogrock3t/go-lw-avito/internal/grpc/trip"
 	"github.com/ogrock3t/go-lw-avito/internal/infra/telemetry"
 	"github.com/ogrock3t/go-lw-avito/internal/model"
+	"github.com/ogrock3t/go-lw-avito/internal/retry"
 	"github.com/ogrock3t/go-lw-avito/internal/worker/positions"
 )
 
@@ -115,7 +118,8 @@ func TestContainer_CloseDrainsHTTPThenWorkersBeforeClosingResources(t *testing.T
 		}
 	}()
 	gateway, err := push.NewGateway(
-		pushListener.Addr().String(), 5*time.Second, tracenoop.NewTracerProvider(), metricnoop.NewMeterProvider(),
+		config.PushConfig{GRPCAddr: pushListener.Addr().String(), RequestTimeout: 5 * time.Second, RateLimitRPS: 20, RateLimitBurst: 40},
+		retry.Policy{MaxAttempts: 1}, tracenoop.NewTracerProvider(), metricnoop.NewMeterProvider(),
 	)
 	if err != nil {
 		t.Fatalf("create push gateway: %v", err)
@@ -189,6 +193,11 @@ func TestContainer_CloseDrainsHTTPThenWorkersBeforeClosingResources(t *testing.T
 	if err := app.Start(ctx); err != nil {
 		t.Fatalf("start application: %v", err)
 	}
+	outboxCtx, cancelOutbox := context.WithCancel(ctx)
+	defer cancelOutbox()
+	app.cancelOutbox = cancelOutbox
+	app.outboxDone = make(chan struct{})
+	go func() { <-outboxCtx.Done(); close(app.outboxDone) }()
 	sendTick(t, ticks)
 	waitShutdownEvent(t, pushStarted)
 	sendTick(t, ticks)
@@ -217,11 +226,15 @@ func TestContainer_CloseDrainsHTTPThenWorkersBeforeClosingResources(t *testing.T
 		_ = connection.Close()
 		t.Error("HTTP server still accepts connections during shutdown")
 	}
+	if outboxCtx.Err() != nil {
+		t.Error("outbox stopped before HTTP drained")
+	}
 	close(releaseHTTP)
 	if err := waitShutdownEvent(t, responseDone); err != nil {
 		t.Fatalf("finish HTTP request: %v", err)
 	}
 	waitShutdownEvent(t, scannerStopped)
+	waitShutdownEvent(t, app.outboxDone)
 	select {
 	case err := <-shutdownDone:
 		t.Fatalf("application closed before workers drained: %v", err)
@@ -311,7 +324,7 @@ func TestContainer_CloseDrainsWorkerWithOpenHealthWatch(t *testing.T) {
 		t.Fatalf("create position worker: %v", err)
 	}
 	app := &Container{
-		HTTPServer: &http.Server{}, GRPCServer: server, Logger: logger,
+		HTTPServer: &http.Server{ReadHeaderTimeout: time.Second}, GRPCServer: server, Logger: logger,
 		telemetry:      &telemetry.Telemetry{TracerProvider: tracerProvider, MeterProvider: meterProvider},
 		positionWorker: worker, cancelHTTP: func() {},
 	}
@@ -549,4 +562,16 @@ func waitShutdownEvent[T any](t *testing.T, event <-chan T) T {
 		var zero T
 		return zero
 	}
+}
+
+func TestOutboxShutdownDeadline(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		app := Container{outboxDone: make(chan struct{})}
+		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+		defer cancel()
+		start := time.Now()
+		if err := app.closeResources(ctx); !errors.Is(err, context.DeadlineExceeded) || time.Since(start) != time.Second {
+			t.Fatalf("elapsed=%v err=%v", time.Since(start), err)
+		}
+	})
 }

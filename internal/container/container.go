@@ -32,12 +32,14 @@ import (
 	"github.com/ogrock3t/go-lw-avito/internal/infra/postgres"
 	"github.com/ogrock3t/go-lw-avito/internal/infra/postgres/transaction"
 	telemetryinfra "github.com/ogrock3t/go-lw-avito/internal/infra/telemetry"
+	outboxrepo "github.com/ogrock3t/go-lw-avito/internal/repository/outbox"
 	"github.com/ogrock3t/go-lw-avito/internal/repository/trip"
 	createuc "github.com/ogrock3t/go-lw-avito/internal/usecase/trip/create"
 	finishuc "github.com/ogrock3t/go-lw-avito/internal/usecase/trip/finish"
 	getuc "github.com/ogrock3t/go-lw-avito/internal/usecase/trip/get"
 	getpositionsuc "github.com/ogrock3t/go-lw-avito/internal/usecase/trip/getpositions"
 	savepositionsuc "github.com/ogrock3t/go-lw-avito/internal/usecase/trip/savepositions"
+	"github.com/ogrock3t/go-lw-avito/internal/worker/outbox"
 	"github.com/ogrock3t/go-lw-avito/internal/worker/positions"
 )
 
@@ -54,6 +56,9 @@ type Container struct {
 	commandConsumer *kafka.Consumer
 	positionTicker  positions.Ticker
 	positionWorker  *positions.Worker
+	outboxWorker    *outbox.Worker
+	cancelOutbox    context.CancelFunc
+	outboxDone      chan struct{}
 
 	cancelHTTP      context.CancelFunc
 	httpConnections sync.WaitGroup
@@ -123,8 +128,8 @@ func New(ctx context.Context, cfg config.Config) (_ *Container, err error) {
 	}
 
 	app.pushGateway, err = push.NewGateway(
-		cfg.Push.GRPCAddr,
-		cfg.Push.RequestTimeout,
+		cfg.Push,
+		cfg.Retry,
 		telemetryService.TracerProvider,
 		telemetryService.MeterProvider,
 	)
@@ -133,10 +138,16 @@ func New(ctx context.Context, cfg config.Config) (_ *Container, err error) {
 	}
 
 	app.eventProducer, err = kafka.NewProducer(
-		cfg.Broker, telemetryService.Logger, telemetryService.TracerProvider, telemetryService.MeterProvider,
+		cfg.Broker, cfg.Retry, telemetryService.Logger, telemetryService.TracerProvider, telemetryService.MeterProvider,
 	)
 	if err != nil {
 		return nil, fmt.Errorf("create event producer: %w", err)
+	}
+
+	events := outboxrepo.New(app.pool)
+	app.outboxWorker, err = outbox.New(cfg, events, txManager, app.eventProducer, app.Logger, telemetryService.MeterProvider)
+	if err != nil {
+		return nil, fmt.Errorf("create outbox worker: %w", err)
 	}
 
 	app.positionTicker, err = positions.NewTicker(
@@ -188,7 +199,7 @@ func New(ctx context.Context, cfg config.Config) (_ *Container, err error) {
 		txManager,
 		telemetryService.Logger,
 		tripMetrics,
-		app.eventProducer,
+		events,
 	)
 	savePositionUseCase := savepositionsuc.NewUseCase(
 		tripRepository,
@@ -311,6 +322,15 @@ func (c *Container) Start(ctx context.Context) error {
 	if err := c.positionWorker.Start(ctx); err != nil {
 		return fmt.Errorf("start position worker: %w", err)
 	}
+	if c.outboxWorker != nil {
+		workCtx, cancel := context.WithCancel(ctx)
+		c.cancelOutbox = cancel
+		c.outboxDone = make(chan struct{})
+		go func() {
+			defer close(c.outboxDone)
+			c.outboxWorker.Run(workCtx)
+		}()
+	}
 	if c.commandConsumer != nil {
 		c.commandConsumer.Start(ctx)
 	}
@@ -320,14 +340,6 @@ func (c *Container) Start(ctx context.Context) error {
 
 func (c *Container) Close(ctx context.Context) error {
 	var shutdownErr error
-	var consumerDone chan error
-	if c.commandConsumer != nil {
-		consumerDone = make(chan error, 1)
-		go func() {
-			consumerDone <- c.commandConsumer.Close(ctx)
-		}()
-	}
-
 	var grpcDone chan error
 	if c.GRPCServer != nil {
 		grpcDone = make(chan error, 1)
@@ -362,6 +374,17 @@ func (c *Container) Close(ctx context.Context) error {
 		shutdownErr = errors.Join(shutdownErr, <-grpcDone)
 	}
 
+	if c.cancelOutbox != nil {
+		c.cancelOutbox()
+	}
+	var consumerDone chan error
+	if c.commandConsumer != nil {
+		consumerDone = make(chan error, 1)
+		go func() {
+			consumerDone <- c.commandConsumer.Close(ctx)
+		}()
+	}
+
 	if err := c.positionWorker.Shutdown(ctx); err != nil {
 		shutdownErr = errors.Join(
 			shutdownErr,
@@ -375,10 +398,7 @@ func (c *Container) Close(ctx context.Context) error {
 	}
 
 	if err := c.closeResources(ctx); err != nil {
-		c.Logger.Warn(
-			"failed to close service resources",
-			slog.Any("error", err),
-		)
+		shutdownErr = errors.Join(shutdownErr, fmt.Errorf("close service resources: %w", err))
 	}
 
 	return shutdownErr
@@ -407,6 +427,13 @@ func (c *Container) closeResources(ctx context.Context) error {
 		}
 	}
 
+	if c.outboxDone != nil {
+		select {
+		case <-c.outboxDone:
+		case <-ctx.Done():
+			return errors.Join(closeErr, fmt.Errorf("stop outbox: %w", ctx.Err()))
+		}
+	}
 	if c.eventProducer != nil {
 		c.eventProducer.Close()
 	}

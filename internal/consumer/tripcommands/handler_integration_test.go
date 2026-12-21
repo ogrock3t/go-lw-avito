@@ -31,6 +31,7 @@ import (
 	"github.com/ogrock3t/go-lw-avito/internal/infra/telemetry"
 	"github.com/ogrock3t/go-lw-avito/internal/model"
 	triprepo "github.com/ogrock3t/go-lw-avito/internal/repository/trip"
+	"github.com/ogrock3t/go-lw-avito/internal/retry"
 	"github.com/ogrock3t/go-lw-avito/internal/usecase/trip/create"
 )
 
@@ -197,7 +198,7 @@ func startCommandTestConsumer(
 		t.Fatalf("create trip metrics: %v", err)
 	}
 	creator := create.NewUseCase(triprepo.NewRepository(pool), transaction.NewTxManager(pool), logger, metrics)
-	producer, err := kafka.NewProducer(cfg, logger, tracer, meter)
+	producer, err := kafka.NewProducer(cfg, retry.Policy{MaxAttempts: 1}, logger, tracer, meter)
 	if err != nil {
 		t.Fatalf("create DLQ producer: %v", err)
 	}

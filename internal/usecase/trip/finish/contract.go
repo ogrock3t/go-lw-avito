@@ -24,6 +24,6 @@ type tripMetrics interface {
 	TripCompleted(ctx context.Context)
 }
 
-type tripCompletedPublisher interface {
-	PublishTripCompleted(ctx context.Context, finished trip.Trip)
+type eventOutbox interface {
+	EnqueueTripCompleted(ctx context.Context, finished trip.Trip) error
 }

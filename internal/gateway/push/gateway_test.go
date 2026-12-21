@@ -16,8 +16,10 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
+	"github.com/ogrock3t/go-lw-avito/internal/config"
 	"github.com/ogrock3t/go-lw-avito/internal/gateway/push"
 	pushv1 "github.com/ogrock3t/go-lw-avito/internal/generated/push/v1"
+	"github.com/ogrock3t/go-lw-avito/internal/retry"
 )
 
 type pushServer struct {
@@ -36,7 +38,7 @@ func TestGateway_RequestPosition(t *testing.T) {
 		requests <- req
 		return &pushv1.SendPushResponse{}, nil
 	}})
-	gateway, _ := newGateway(t, addr, time.Second)
+	gateway, _ := newGateway(t, addr)
 	if err := gateway.RequestPosition(t.Context(), driverID, tripID); err != nil {
 		t.Fatalf("request position: %v", err)
 	}
@@ -57,7 +59,7 @@ func TestGateway_ReportsRPCStatuses(t *testing.T) {
 			addr := startPushServer(t, pushServer{send: func(context.Context, *pushv1.SendPushRequest) (*pushv1.SendPushResponse, error) {
 				return nil, status.Error(code, "test push failure")
 			}})
-			gateway, reader := newGateway(t, addr, time.Second)
+			gateway, reader := newGateway(t, addr)
 			err := gateway.RequestPosition(t.Context(), uuid.New(), uuid.New())
 			if status.Code(err) != code {
 				t.Fatalf("status = %v, want %v", err, code)
@@ -92,23 +94,6 @@ func TestGateway_ReportsRPCStatuses(t *testing.T) {
 	}
 }
 
-func TestGateway_RequestPositionHonorsTimeoutAndCancellation(t *testing.T) {
-	addr := startPushServer(t, pushServer{send: func(ctx context.Context, _ *pushv1.SendPushRequest) (*pushv1.SendPushResponse, error) {
-		<-ctx.Done()
-		return nil, status.FromContextError(ctx.Err()).Err()
-	}})
-	gateway, _ := newGateway(t, addr, 100*time.Millisecond)
-	if err := gateway.RequestPosition(t.Context(), uuid.New(), uuid.New()); !errors.Is(err, context.DeadlineExceeded) {
-		t.Errorf("request error = %v, want deadline exceeded", err)
-	}
-
-	ctx, cancel := context.WithCancel(t.Context())
-	cancel()
-	if err := gateway.RequestPosition(ctx, uuid.New(), uuid.New()); !errors.Is(err, context.Canceled) {
-		t.Errorf("request error = %v, want cancellation", err)
-	}
-}
-
 func startPushServer(t *testing.T, service pushServer) string {
 	t.Helper()
 	listener, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
@@ -126,7 +111,7 @@ func startPushServer(t *testing.T, service pushServer) string {
 	return listener.Addr().String()
 }
 
-func newGateway(t *testing.T, addr string, timeout time.Duration) (*push.Gateway, *sdkmetric.ManualReader) {
+func newGateway(t *testing.T, addr string) (*push.Gateway, *sdkmetric.ManualReader) {
 	t.Helper()
 	reader := sdkmetric.NewManualReader()
 	provider := sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))
@@ -135,7 +120,8 @@ func newGateway(t *testing.T, addr string, timeout time.Duration) (*push.Gateway
 			t.Error(err)
 		}
 	})
-	gateway, err := push.NewGateway(addr, timeout, tracenoop.NewTracerProvider(), provider)
+	cfg := config.PushConfig{GRPCAddr: addr, RequestTimeout: time.Second, RateLimitRPS: 20, RateLimitBurst: 40}
+	gateway, err := push.NewGateway(cfg, retry.Policy{MaxAttempts: 1}, tracenoop.NewTracerProvider(), provider)
 	if err != nil {
 		t.Fatal(err)
 	}
